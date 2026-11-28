@@ -10,9 +10,11 @@ import re
 from typing import Any, Dict, Iterable, List, Optional
 
 # Hardware and common acronyms kept uppercase. Extend per call or with the
-# ABLETON_MCP_ACRONYMS environment variable (comma-separated).
+# ABLETON_MCP_ACRONYMS environment variable (comma-separated). An entry containing a hyphen
+# (OP-XY) is the hardware's real name and is kept whole, hyphen included, instead of being
+# split into OP_XY.
 DEFAULT_ACRONYMS = (
-    "OPXY", "OP1", "NGEN", "DFAM", "P12", "MPC", "ZOIA", "UAD", "SSL", "MIDI", "FX", "EQ",
+    "OPXY", "OP-XY", "OP1", "NGEN", "DFAM", "P12", "MPC", "ZOIA", "UAD", "SSL", "MIDI", "FX", "EQ",
     "LFO", "DI", "DAW", "HX", "LDF3", "CV", "VCO", "VCF", "VCA", "DJ",
 )
 
@@ -46,13 +48,25 @@ def is_default_name(name: str) -> bool:
 def normalize_track_name(name: str, acronyms: frozenset) -> str:
     """Studio-style name: separators/specials -> '_', known acronyms uppercased.
 
-    Only separators and acronyms change; other capitalization is left alone.
-    Returns "" when nothing usable is left.
+    Only separators and acronyms change; other capitalization is left alone. Hyphenated
+    acronyms such as OP-XY are protected as a unit. Returns "" when nothing usable is left.
     """
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", (name or "").strip()).strip("_")
+    text = (name or "").strip()
+    protected: List[str] = []
+    for acr in sorted((a for a in acronyms if "-" in a), key=len, reverse=True):
+        pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(acr) + r"(?![A-Za-z0-9])", re.IGNORECASE)
+
+        def keep(_match, acr=acr):
+            protected.append(acr)
+            return "ZZPROT%dZZ" % (len(protected) - 1)
+        text = pattern.sub(keep, text)
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
     tokens = [t for t in cleaned.split("_") if t]
     fixed = [t.upper() if t.upper() in acronyms else t for t in tokens]
-    return "_".join(fixed)
+    result = "_".join(fixed)
+    for i, acr in enumerate(protected):
+        result = result.replace("ZZPROT%dZZ" % i, acr)
+    return result
 
 
 def _is_empty_track(track: Dict[str, Any]) -> bool:
