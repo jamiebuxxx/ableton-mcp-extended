@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional
 # Hardware and common acronyms kept uppercase. Extend per call or with the
 # ABLETON_MCP_ACRONYMS environment variable (comma-separated).
 DEFAULT_ACRONYMS = (
-    "OPXY", "DFAM", "P12", "MPC", "ZOIA", "UAD", "SSL", "MIDI", "FX", "EQ",
+    "OPXY", "OP1", "NGEN", "DFAM", "P12", "MPC", "ZOIA", "UAD", "SSL", "MIDI", "FX", "EQ",
     "LFO", "DI", "DAW", "HX", "LDF3", "CV", "VCO", "VCF", "VCA", "DJ",
 )
 

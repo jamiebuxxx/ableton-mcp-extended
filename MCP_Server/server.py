@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, List, Union
 
@@ -263,6 +264,24 @@ def _import_hygiene():
     except ImportError:
         from MCP_Server import hygiene
     return hygiene
+
+
+def _import_mixcheck():
+    """Return the mixcheck module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import mixcheck
+    except ImportError:
+        from MCP_Server import mixcheck
+    return mixcheck
+
+
+def _import_mixanalysis():
+    """Return the mixanalysis module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import mixanalysis
+    except ImportError:
+        from MCP_Server import mixanalysis
+    return mixanalysis
 
 
 def _import_snapshots():
@@ -1508,6 +1527,80 @@ def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "")
     except Exception as e:
         logger.error(f"Error running session hygiene: {str(e)}")
         return f"Error running session hygiene: {str(e)}"
+
+
+# --- Mix check ---
+
+
+def _mixcheck_intent_path(mc) -> Any:
+    ableton = get_ableton_connection()
+    session = ableton.send_command("get_session_info")
+    return mc.intent_path_for(session.get("file_path"))
+
+
+@mcp.tool()
+def analyze_stems(ctx: Context, stems_dir: str, show_accepted: bool = False) -> str:
+    """Analyze exported stems and suggest EQ, compression, gain staging and stereo fixes.
+
+    Export first: File > Export Audio/Video with "All Individual Tracks" (WAV), then pass
+    the folder. Measures level/headroom, octave-band balance, resonances, dynamics and
+    stereo behaviour per stem, then flags problems with concrete settings. Studio rules:
+    drums forward in the mix, kick and snare mono, bass mono under ~120 Hz. Stems are
+    mixed post-fader, so levels reflect the current balance. Needs numpy in the server's
+    environment.
+
+    Anything you marked intentional with mixcheck_accept is left out of the report.
+
+    Parameters:
+    - stems_dir: Folder containing the exported .wav stems.
+    - show_accepted: If True, also show the flags you marked as intentional.
+    """
+    try:
+        mc = _import_mixcheck()
+        ma = _import_mixanalysis()
+        folder = Path(stems_dir).expanduser()
+        if not folder.is_dir():
+            return "Error: '{0}' is not a folder.".format(stems_dir)
+        if not list(folder.glob("*.wav")):
+            return "No .wav stems found in {0}. Export with File > Export Audio/Video (WAV).".format(folder)
+        stems = ma.analyze_folder(folder)
+        intent = mc.load_intent(_mixcheck_intent_path(mc))
+        findings, hidden, roles = mc.build_report(stems, intent.get("roles"), intent, show_accepted)
+        return mc.format_report(stems, findings, hidden, roles)
+    except Exception as e:
+        logger.error(f"Error analyzing stems: {str(e)}")
+        return f"Error analyzing stems: {str(e)}"
+
+
+@mcp.tool()
+def mixcheck_accept(ctx: Context, track: str, flag: str = "*", role: str = "") -> str:
+    """Record that something in the mix is intentional so mix checks stop flagging it,
+    or set what role a stem has.
+
+    Parameters:
+    - track: Stem/track name as it appears in the report ("*" for every track).
+    - flag: Flag id to accept (e.g. not_mono, harsh, mud, resonance, over_compressed); "*" accepts all
+      flags for that track.
+    - role: Optional. Set the track's role (kick, snare, clap, hat, tom, perc, drums, bass, pad, lead, keys,
+      vox, synth, fx, guitar, strings, other) when its name does not make it obvious. When given,
+      only the role is set and no flag is accepted.
+    """
+    try:
+        mc = _import_mixcheck()
+        path = _mixcheck_intent_path(mc)
+        intent = mc.load_intent(path)
+        if role:
+            intent["roles"][track] = role
+            mc.save_intent(path, intent)
+            return "Role for '{0}' set to {1}.".format(track, role)
+        added = mc.accept_flag(intent, track, flag)
+        mc.save_intent(path, intent)
+        what = "all flags" if flag == "*" else "'{0}'".format(flag)
+        return ("Noted: {0} on {1} is intentional and will not be flagged."
+                if added else "Already noted: {0} on {1}.").format(what, track)
+    except Exception as e:
+        logger.error(f"Error saving mix intent: {str(e)}")
+        return f"Error saving mix intent: {str(e)}"
 
 
 @mcp.tool()

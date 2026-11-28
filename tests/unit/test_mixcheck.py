@@ -1,0 +1,209 @@
+"""Unit tests for mix check rules and intent handling (pure Python, no numpy)."""
+import copy
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+_mock_mcp_module = MagicMock()
+_mock_fastmcp = MagicMock()
+_mock_fastmcp.FastMCP.return_value.tool.return_value = lambda fn: fn
+sys.modules['mcp'] = _mock_mcp_module
+sys.modules['mcp.server'] = MagicMock()
+sys.modules['mcp.server.fastmcp'] = _mock_fastmcp
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+
+from MCP_Server import mixcheck as mc
+from MCP_Server.server import mixcheck_accept
+
+QUIET = -120.0
+
+
+def metrics(peak=-8.0, rms=-20.0, crest=12.0, bands=None, corr=0.5, side_mid=-6.0,
+            low_side_mid=-30.0, mono_loss=-0.5, clipped=0, dc=0.0, mono_file=False,
+            resonances=None, silent=False):
+    b = {"31.5": -60.0, "63.0": -40.0, "125": -30.0, "250": -30.0, "500": -30.0,
+         "1000": -30.0, "2000": -30.0, "4000": -32.0, "8000": -36.0, "16000": -50.0}
+    b.update(bands or {})
+    return {"peak_db": peak, "rms_db": rms, "crest_db": crest, "clipped_samples": clipped,
+            "dc_offset": dc, "silent": silent, "is_mono_file": mono_file, "bands_db": b,
+            "resonances": resonances or [], "centroid_hz": 1000,
+            "stereo": {"correlation": corr, "side_mid_db": side_mid,
+                       "low_side_mid_db": low_side_mid, "mono_loss_db": mono_loss}}
+
+
+def flags(findings):
+    return {(f["track"], f["flag"]) for f in findings}
+
+
+def run(stems, overrides=None, intent=None, show=False):
+    intent = intent or {"accepted": [], "roles": {}}
+    return mc.build_report(stems, overrides, intent, show)
+
+
+class TestRoles:
+    def test_detects_roles_from_studio_style_names(self):
+        assert mc.detect_role("DFAM_Kick_Dry") == "kick"
+        assert mc.detect_role("NGEN_DrmGn") == "drums"
+        assert mc.detect_role("P12_Pad_Wet") == "pad"
+        assert mc.detect_role("Snare_Top") == "snare"
+        assert mc.detect_role("OPXY_Aud") == "other"
+
+    def test_override_wins(self):
+        assert mc.detect_role("OPXY_Aud", {"OPXY_Aud": "bass"}) == "bass"
+
+
+class TestGainAndLow:
+    def test_clipping_and_hot_peak(self):
+        f, _, _ = run({"A": metrics(peak=0.0, clipped=12), "B": metrics(peak=-0.3)})
+        assert ("A", "clipping") in flags(f) and ("B", "peak_hot") in flags(f)
+        assert ("A", "peak_hot") not in flags(f)
+
+    def test_very_quiet_is_info(self):
+        f, _, _ = run({"A": metrics(peak=-40, rms=-52)})
+        assert [x["severity"] for x in f if x["flag"] == "very_quiet"] == ["info"]
+
+    def test_sub_rumble_for_non_bass_but_not_for_bass_or_kick(self):
+        rumble = metrics(bands={"31.5": -30.0})
+        f, _, _ = run({"Pad_Wet": rumble, "Bass_Dry": copy.deepcopy(rumble), "Kick_Dry": copy.deepcopy(rumble)})
+        assert ("Pad_Wet", "sub_rumble") in flags(f)
+        assert ("Bass_Dry", "sub_rumble") not in flags(f)
+        assert ("Kick_Dry", "sub_rumble") not in flags(f)
+
+    def test_low_cut_needed_for_pad(self):
+        f, _, _ = run({"Pad_Wet": metrics(bands={"63.0": -28.0})})
+        assert ("Pad_Wet", "low_cut_needed") in flags(f)
+
+
+class TestTone:
+    def test_mud_detected_with_concrete_cut(self):
+        f, _, _ = run({"Keys_Dry": metrics(bands={"250": -20.0, "500": -20.0})})
+        mud = [x for x in f if x["flag"] == "mud"][0]
+        assert "300 Hz" in mud["text"] and "2-3 dB" in mud["text"]
+
+    def test_harsh_not_flagged_for_hats_but_flagged_for_lead(self):
+        bright = metrics(bands={"2000": -24.0, "4000": -22.0})
+        f, _, _ = run({"Lead_Dry": bright, "Hat_Closed": copy.deepcopy(bright)})
+        assert ("Lead_Dry", "harsh") in flags(f)
+        assert ("Hat_Closed", "harsh") not in flags(f)
+
+    def test_snare_gets_more_headroom_before_harsh(self):
+        mild = metrics(bands={"2000": -25.0, "4000": -25.0})  # +5 dB over 500-1k
+        f, _, _ = run({"Snare_Top": mild, "Lead_Dry": copy.deepcopy(mild)})
+        assert ("Lead_Dry", "harsh") in flags(f) and ("Snare_Top", "harsh") not in flags(f)
+
+    def test_resonance_flagged_only_when_prominent_and_not_for_hats(self):
+        res = [{"freq_hz": 3047.8, "prominence_db": 18.3}]
+        f, _, _ = run({"Lead_Dry": metrics(resonances=res), "Hat_Closed": metrics(resonances=res)})
+        assert ("Lead_Dry", "resonance") in flags(f) and ("Hat_Closed", "resonance") not in flags(f)
+        weak = [{"freq_hz": 900, "prominence_db": 8.5}]
+        f2, _, _ = run({"Lead_Dry": metrics(resonances=weak)})
+        assert ("Lead_Dry", "resonance") not in flags(f2)
+
+
+class TestDynamicsAndStereo:
+    def test_over_compressed_drums_and_over_dynamic_pad(self):
+        f, _, _ = run({"Kick_Dry": metrics(crest=3.0), "Pad_Wet": metrics(crest=24.0)})
+        assert ("Kick_Dry", "over_compressed") in flags(f)
+        assert ("Pad_Wet", "over_dynamic") in flags(f)
+
+    def test_core_drums_must_be_mono_but_other_roles_may_be_wide(self):
+        wide = metrics(corr=0.2, side_mid=-4.0)
+        f, _, _ = run({"Kick_Dry": wide, "Snare_Top": copy.deepcopy(wide), "Pad_Wet": copy.deepcopy(wide)})
+        assert ("Kick_Dry", "not_mono") in flags(f) and ("Snare_Top", "not_mono") in flags(f)
+        assert ("Pad_Wet", "not_mono") not in flags(f)
+
+    def test_mono_core_passes_when_mono(self):
+        f, _, _ = run({"Kick_Dry": metrics(corr=1.0, side_mid=-60.0, mono_file=False)})
+        assert ("Kick_Dry", "not_mono") not in flags(f)
+
+    def test_bass_wide_below_120(self):
+        f, _, _ = run({"Bass_Dry": metrics(low_side_mid=-10.0)})
+        assert ("Bass_Dry", "bass_wide_low") in flags(f)
+
+    def test_phase_and_mono_compat(self):
+        f, _, _ = run({"Pad_Wet": metrics(corr=-0.6, mono_loss=-9.0), "Keys_Dry": metrics(corr=0.3, mono_loss=-4.5)})
+        assert ("Pad_Wet", "phase_issue") in flags(f) and ("Keys_Dry", "mono_compat") in flags(f)
+
+
+class TestMixLevel:
+    def test_drums_back_flagged_with_amount(self):
+        stems = {"NGEN_DrmGn": metrics(rms=-30.0), "P12_Pad_Wet": metrics(rms=-18.0)}
+        f, _, _ = run(stems)
+        d = [x for x in f if x["flag"] == "drums_back"][0]
+        assert "12" in d["text"] and "forward" in d["text"]
+
+    def test_drums_forward_not_flagged(self):
+        stems = {"NGEN_DrmGn": metrics(rms=-14.0), "P12_Pad_Wet": metrics(rms=-20.0)}
+        f, _, _ = run(stems)
+        assert ("MIX", "drums_back") not in flags(f)
+
+    def test_kick_bass_clash(self):
+        k = metrics(bands={"63.0": -22.0, "125": -28.0})
+        b = metrics(bands={"63.0": -24.0, "125": -30.0})
+        f, _, _ = run({"Kick_Dry": k, "Bass_Dry": b})
+        assert ("MIX", "kick_bass_clash") in flags(f)
+
+    def test_band_crowded_needs_four_stems(self):
+        crowd = {n: metrics(bands={"250": -20.0}) for n in ("A_Keys", "B_Pad", "C_Synth", "D_Lead")}
+        f, _, _ = run(crowd)
+        assert ("MIX", "band_crowded") in flags(f)
+        f2, _, _ = run({n: crowd[n] for n in ("A_Keys", "B_Pad", "C_Synth")})
+        assert ("MIX", "band_crowded") not in flags(f2)
+
+    def test_silent_and_error_stems_are_handled(self):
+        f, _, _ = run({"Quiet": metrics(silent=True), "Broken": {"error": "bad file"}})
+        assert ("Broken", "unreadable") in flags(f)
+
+
+class TestIntent:
+    def test_accepted_flags_are_hidden_and_counted_silently(self):
+        stems = {"Kick_Dry": metrics(corr=0.2, side_mid=-4.0)}
+        intent = {"accepted": [{"track": "Kick_Dry", "flag": "not_mono"}], "roles": {}}
+        f, hidden, roles = run(stems, intent=intent)
+        assert ("Kick_Dry", "not_mono") not in flags(f) and hidden == 1
+        f2, hidden2, _ = run(stems, intent=intent, show=True)
+        assert ("Kick_Dry", "not_mono") in flags(f2) and hidden2 == 0
+
+    def test_wildcards(self):
+        stems = {"Kick_Dry": metrics(corr=0.2, side_mid=-4.0, peak=-0.2)}
+        intent = {"accepted": [{"track": "Kick_Dry", "flag": "*"}], "roles": {}}
+        f, hidden, _ = run(stems, intent=intent)
+        assert f == [] and hidden >= 2
+
+    def test_intent_file_roundtrip_and_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = mc.intent_path_for(str(Path(tmp) / "My Song Project" / "song.als"))
+            assert p == Path(tmp) / "My Song Project" / "mixcheck" / "intent.json"
+            data = mc.load_intent(p)
+            assert data == {"accepted": [], "roles": {}}
+            assert mc.accept_flag(data, "Kick_Dry", "not_mono") is True
+            assert mc.accept_flag(data, "Kick_Dry", "not_mono") is False
+            mc.save_intent(p, data)
+            assert mc.is_accepted(mc.load_intent(p), "Kick_Dry", "not_mono")
+            assert not mc.is_accepted(mc.load_intent(p), "Kick_Dry", "harsh")
+
+    def test_report_text_lists_findings_by_severity(self):
+        stems = {"Kick_Dry": metrics(peak=0.0, clipped=5, crest=3.0)}
+        f, hidden, roles = run(stems)
+        text = mc.format_report(stems, f, hidden, roles)
+        assert text.index("[FIX]") < text.index("[CHECK]")
+        assert "Kick_Dry [kick]" in text
+
+
+class TestAcceptTool:
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_accept_persists_next_to_the_set_and_sets_roles(self, mock_conn):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = MagicMock()
+            conn.send_command.return_value = {"file_path": str(Path(tmp) / "p" / "s.als")}
+            mock_conn.return_value = conn
+            r1 = mixcheck_accept(MagicMock(), track="Kick_Dry", flag="not_mono")
+            r2 = mixcheck_accept(MagicMock(), track="Kick_Dry", flag="not_mono")
+            r3 = mixcheck_accept(MagicMock(), track="OPXY_Aud", role="bass")
+            assert "intentional" in r1 and "Already noted" in r2 and "set to bass" in r3
+            data = mc.load_intent(Path(tmp) / "p" / "mixcheck" / "intent.json")
+            assert data["accepted"] == [{"track": "Kick_Dry", "flag": "not_mono"}]
+            assert data["roles"] == {"OPXY_Aud": "bass"}

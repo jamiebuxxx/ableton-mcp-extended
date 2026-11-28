@@ -33,6 +33,10 @@ packages = ["MCP_Server", "elevenlabs_mcp", "AbletonMCP_UDP"]
 "Bug Tracker" = "https://github.com/uisato/ableton-mcp-extended/issues"
 
 [project.optional-dependencies]
+# Stem analysis (analyze_stems): pip install -e ".[analysis]"
+analysis = [
+    "numpy>=1.24",
+]
 xy_controller = [
     "pynput>=1.7.6",
     "screeninfo>=0.8.1",
