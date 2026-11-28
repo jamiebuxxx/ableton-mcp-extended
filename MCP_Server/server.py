@@ -1963,6 +1963,50 @@ def analyze_song_cancel(ctx: Context) -> str:
 
 
 @mcp.tool()
+def suggest_roles(ctx: Context, seconds: float = 8.0) -> str:
+    """Guess each track's role from how it sounds, for you to confirm. Changes nothing.
+
+    Uses the last analyze_song run when there is one (the most reliable source); otherwise listens
+    to the analyzers for `seconds` while you play a representative section. Low sustained mono
+    reads as bass, low spiky as kick, high spiky as hat, mid sustained as pad/keys. Confirm a
+    guess with mixcheck_accept(track=..., role=...); nothing is assigned automatically.
+    """
+    try:
+        sc = _import_songcheck()
+        mc = _import_mixcheck()
+        job = _song_job.get("job")
+        intent = mc.load_intent(_mixcheck_intent_path(mc))
+        if job is not None and job.slices:
+            slices, source = list(job.slices), "the last analyze_song run (%d slices)" % len(job.slices)
+        else:
+            busy = _song_job_busy_message()
+            if busy:
+                return busy + " Its first slice is not finished yet."
+            link = _import_analyzer_link()
+            seconds = max(0.5, min(float(seconds), 30.0))
+            heard = link.listen(seconds)
+            if "error" in heard:
+                return heard["error"]
+            if not heard["frames"]:
+                return ("No analyzer data. Run analyzer_setup, start playback of a representative section, "
+                        "or run analyze_song_start first.")
+            ableton = get_ableton_connection()
+            states, faders = {}, {}
+            for track_id in heard["tracks"]:
+                st = _live_track_state(ableton, mc, track_id)
+                states[track_id] = {"name": st["name"], "mute": st["mute"], "is_group": st["is_group"]}
+                faders[track_id] = (st["fader_db"], st["fader_exact"])
+            tracks, _ = sc.slice_tracks(heard["tracks"], states, faders)
+            slices, source = [sc.make_slice(0, 0.0, 0.0, seconds, tracks)], "%gs of live playback" % seconds
+        aggregates = sc.aggregate_tracks(slices)
+        current = {n: mc.detect_role(n, intent.get("roles")) for n in aggregates}
+        return sc.format_role_suggestions(sc.suggest_roles(aggregates, current), source)
+    except Exception as e:
+        logger.error("suggest_roles failed: %s", e)
+        return "Error suggesting roles: %s" % e
+
+
+@mcp.tool()
 def mixcheck_accept(ctx: Context, track: str, flag: str = "*", role: str = "") -> str:
     """Record that something in the mix is intentional so mix checks stop flagging it,
     or set what role a stem has.

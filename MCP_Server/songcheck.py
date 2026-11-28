@@ -716,3 +716,86 @@ def format_status(status: Dict[str, Any]) -> str:
     if state not in RUNNING_STATES:
         lines.append("Run analyze_song_report for the full report.")
     return "\n".join(lines)
+
+
+# --- role suggestions (never applied automatically) ---------------------------
+
+SPIKY_CREST_DB = 14.0
+SUSTAINED_CREST_DB = 11.0
+_BAND_GROUPS = {"low": ("31.5", "63.0", "125"), "lowmid": ("250", "500"),
+                "mid": ("1000", "2000"), "high": ("4000", "8000", "16000")}
+
+
+def band_shares(bands: Dict[str, float]) -> Dict[str, float]:
+    """Share of total power in low (<180 Hz), low-mid, mid and high (>2.8 kHz) regions."""
+    power = {k: 10 ** (v / 10.0) for k, v in bands.items()}
+    total = sum(power.values()) or 1e-12
+    return {g: sum(power.get(k, 0.0) for k in keys) / total for g, keys in _BAND_GROUPS.items()}
+
+
+def guess_role(agg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Guess a role from an aggregate's spectrum, crest and width; None when nothing stands out.
+
+    Returns {role, confidence ("likely"/"possible"), evidence, alternatives}.
+    """
+    if not agg.get("slices_active") or "bands_median" not in agg:
+        return None
+    shares = band_shares(agg["bands_median"])
+    crest, corr, side = agg["crest_median"], agg["corr_median"], agg["side_mid_median"]
+    spiky, sustained = crest >= SPIKY_CREST_DB, crest <= SUSTAINED_CREST_DB
+    mono = corr >= 0.9 and side <= -15.0
+    shape = "low %d%%, low-mid %d%%, mid %d%%, high %d%%" % tuple(
+        round(100 * shares[g]) for g in ("low", "lowmid", "mid", "high"))
+    feel = "spiky (crest %.0f dB)" % crest if spiky else (
+        "sustained (crest %.0f dB)" % crest if sustained else "crest %.0f dB" % crest)
+    width = "mono" if mono else "stereo (corr %.2f)" % corr
+    evidence = "%s; %s; %s" % (shape, feel, width)
+
+    def out(role, confident, alternatives=()):
+        return {"role": role, "confidence": "likely" if confident else "possible",
+                "evidence": evidence, "alternatives": list(alternatives)}
+
+    if shares["low"] >= 0.6:
+        if spiky:
+            return out("kick", mono, ["tom"])
+        return out("bass", mono and sustained, ["kick"] if not sustained else [])
+    if shares["high"] >= 0.5 and spiky:
+        return out("hat", True, ["perc"])
+    if spiky and shares["mid"] + shares["lowmid"] >= 0.5:
+        return out("perc", False, ["snare", "clap"])
+    if sustained and shares["lowmid"] + shares["mid"] >= 0.5:
+        return out("pad" if not mono else "keys", False, ["keys" if not mono else "pad", "synth"])
+    return None
+
+
+def suggest_roles(aggregates: Dict[str, Dict[str, Any]], current: Dict[str, str]) -> List[Dict[str, Any]]:
+    """One row per track: current role, guess (or None) and whether they disagree."""
+    rows = []
+    for n in sorted(aggregates):
+        guess = guess_role(aggregates[n])
+        cur = current.get(n, "other")
+        rows.append({"track": n, "current": cur, "guess": guess,
+                     "differs": bool(guess) and guess["role"] != cur})
+    return rows
+
+
+def format_role_suggestions(rows: List[Dict[str, Any]], source: str) -> str:
+    lines = ["Role suggestions from %s (nothing is changed; confirm the ones you agree with):" % source, ""]
+    commands = []
+    for r in rows:
+        g = r["guess"]
+        if not g:
+            lines.append("  %s: now %s; no clear guess" % (r["track"], r["current"]))
+            continue
+        alt = " (or %s)" % "/".join(g["alternatives"]) if g["alternatives"] else ""
+        if r["differs"]:
+            lines.append("  %s: now %s -> %s %s%s. %s" % (r["track"], r["current"], g["confidence"], g["role"],
+                                                         alt, g["evidence"]))
+            commands.append('  mixcheck_accept(track="%s", role="%s")' % (r["track"], g["role"]))
+        else:
+            lines.append("  %s: %s agrees with the sound. %s" % (r["track"], r["current"], g["evidence"]))
+    if commands:
+        lines += ["", "To confirm, run (only the ones you agree with):"] + commands
+    lines += ["", "Roles only steer which rules apply (for example kick/snare mono, bass low-end); they never "
+                  "hide a flag. Use mixcheck_accept(track=..., flag=...) for that."]
+    return "\n".join(lines)
