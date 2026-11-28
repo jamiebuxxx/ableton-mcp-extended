@@ -1648,6 +1648,9 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
     per Track ID (mean levels, side-minus-mid, correlation, peak). `port` 0 = default (9879).
     """
     try:
+        busy = _song_job_busy_message()
+        if busy and not port:
+            return busy
         link = _import_analyzer_link()
         result = link.listen(max(0.5, min(float(seconds), 30.0)), port or link.DEFAULT_PORT)
         if "error" in result:
@@ -1674,6 +1677,18 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
     except Exception as e:
         logger.error("analyzer_listen failed: %s", e)
         return "Error listening for analyzer data: %s" % e
+
+
+def _song_job_busy_message() -> str:
+    """Non-empty when an analyze_song job owns the analyzer UDP port."""
+    job = _song_job.get("job")
+    if job is not None and job.is_running():
+        return ("analyze_song is running and is listening to the analyzers; check analyze_song_status, "
+                "or analyze_song_cancel first.")
+    return ""
+
+
+_song_job: Dict[str, Any] = {"job": None}
 
 
 _ANALYZER_URI = "query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:MCP%20Mix%20Analyzer{suffix}.amxd"
@@ -1739,21 +1754,48 @@ def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, 
         return "Error setting up analyzers: %s" % e
 
 
+def _live_track_state(ableton, mc, track_id: int) -> Dict[str, Any]:
+    """Name, mute/solo/group flags and fader gain (dB) for a 1-based track number."""
+    ti = track_id - 1
+    try:
+        info = ableton.send_command("get_track_info", {"track_index": ti})
+    except Exception:
+        info = {}
+    state = {"name": info.get("name") or "track_%d" % track_id, "mute": bool(info.get("mute")),
+             "solo": bool(info.get("solo")), "is_group": bool(info.get("is_group_track"))}
+    try:
+        vol = ableton.send_command("get_track_volume", {"track_index": ti})
+        state["fader_db"], state["fader_exact"] = mc.fader_db(vol.get("volume"), vol.get("volume_display"))
+    except Exception:
+        state["fader_db"], state["fader_exact"] = mc.fader_db(info.get("volume"))
+    return state
+
+
 @mcp.tool()
-def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = False) -> str:
+def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = False, levels: str = "post") -> str:
     """Mix check from live playback: no stem export needed.
 
     Start playback of a representative, loud section first, then call this. It listens to every
     "MCP Mix Analyzer" (see analyzer_setup), then runs the same rules as analyze_stems: gain
-    staging, EQ and balance, dynamics, stereo, drums-forward and kick/bass clashes. Anything you
-    marked intentional with mixcheck_accept is left out. Does not measure narrow resonances, DC
-    offset or stereo under 120 Hz; use analyze_stems for those.
+    staging, EQ and balance, level hierarchy, dynamics, stereo, drums-forward and kick/bass
+    clashes. Anything you marked intentional with mixcheck_accept is left out. Muted tracks are
+    skipped. Does not measure narrow resonances, DC offset or stereo under 120 Hz; use
+    analyze_stems for those. For the whole song use analyze_song_start.
 
     Parameters:
     - seconds: How long to listen (0.5-30). Longer smooths out one-off hits.
     - show_accepted: If True, also show the flags you marked as intentional.
+    - levels: "post" (default) adds each track's fader gain, so levels match the mix you hear.
+      "pre" is a gain-staging pass on the levels after the devices but before the fader
+      (clip/chain headroom); mix-balance rules are skipped in that mode.
     """
     try:
+        levels = str(levels).strip().lower()
+        if levels not in ("post", "pre"):
+            return 'levels must be "post" or "pre".'
+        busy = _song_job_busy_message()
+        if busy:
+            return busy
         mc = _import_mixcheck()
         link = _import_analyzer_link()
         ableton = get_ableton_connection()
@@ -1765,19 +1807,33 @@ def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = Fals
             return ("No analyzer data. Run analyzer_setup, make sure Live is playing, and that the "
                     "analyzer devices are enabled.")
         set_path = ableton.send_command("get_session_info").get("file_path")
-        stems, notes = {}, []
+        stems, notes, skipped, soloed, approx = {}, [], [], [], []
         for track_id, summary in sorted(heard["tracks"].items()):
-            try:
-                name = ableton.send_command("get_track_info", {"track_index": track_id - 1}).get("name") or "track_%d" % track_id
-            except Exception:
-                name = "track_%d" % track_id
-            stems[name] = mc.live_metrics(summary)
+            state = _live_track_state(ableton, mc, track_id)
+            name = state["name"]
+            if state["mute"]:
+                skipped.append(name)
+                continue
+            if state["solo"]:
+                soloed.append(name)
+            metrics = mc.live_metrics(summary)
+            if levels == "post":
+                metrics = mc.apply_fader(metrics, state["fader_db"])
+                if not state["fader_exact"]:
+                    approx.append(name)
+            stems[name] = metrics
             if summary.get("rate_mismatch"):
                 notes.append("%s: analyzer built for %d Hz but Live runs at %d Hz; reload with analyzer_setup(sample_rate=%d, replace=True)." % (
                     name, summary["built_for_hz"], summary["live_hz"], summary["live_hz"]))
         intent = mc.load_intent(mc.intent_path_for(set_path))
-        findings, hidden, roles = mc.build_report(stems, intent.get("roles"), intent, show_accepted)
-        report = mc.format_live_report(stems, findings, hidden, roles, seconds)
+        findings, hidden, roles = mc.build_report(stems, intent.get("roles"), intent, show_accepted, levels)
+        report = mc.format_live_report(stems, findings, hidden, roles, seconds, levels)
+        if skipped:
+            report += "\n\nSkipped (muted): " + ", ".join(skipped)
+        if soloed:
+            report += "\nSolo is on (" + ", ".join(soloed) + "): other tracks may read as silent."
+        if approx:
+            report += "\nFader dB approximated (Live gave no readout) for: " + ", ".join(approx)
         if notes:
             report += "\n\nWARNING: " + " ".join(notes)
         return report

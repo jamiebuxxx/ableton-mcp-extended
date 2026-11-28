@@ -153,6 +153,19 @@ def _mean(*vals: float) -> float:
     return sum(vals) / len(vals)
 
 
+QUIET_TARGET_PEAK_DB = -12.0
+
+
+def _very_quiet_text(peak: float) -> str:
+    gain = round(QUIET_TARGET_PEAK_DB - peak)
+    text = ("Very quiet (peak {0} dBFS). Raise clip gain so peaks land around {1:g} dBFS (about +{2} dB), "
+            "so compressors and saturators work in their sweet spot.".format(peak, QUIET_TARGET_PEAK_DB, gain))
+    if gain > 24:
+        text += (" That is a big jump: hardware captures here often sit 20-40 dB low, so check the "
+                 "interface/capture gain (or normalize the clip) rather than stacking Utility gain.")
+    return text
+
+
 def stem_findings(name: str, m: Dict[str, Any], role: str) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     if m.get("silent"):
@@ -172,9 +185,7 @@ def stem_findings(name: str, m: Dict[str, Any], role: str) -> List[Dict[str, str
                       "Peaks at {0} dBFS, almost no headroom. Trim about {1} dB; stems for Mixbus sit comfortably "
                       "with peaks around -6 to -3 dBFS.".format(peak, max(1, round(peak + 6)))))
     elif peak < -30:
-        out.append(_f(name, "very_quiet", "info",
-                      "Very quiet (peak {0} dBFS). Raise gain about {1} dB before it hits compressors and "
-                      "saturators so they work in their sweet spot.".format(peak, round(-10 - peak))))
+        out.append(_f(name, "very_quiet", "info", _very_quiet_text(peak)))
     if m["dc_offset"] > 0.005:
         out.append(_f(name, "dc_offset", "warn",
                       "DC offset {0}. Add a 20-30 Hz high-pass (EQ Eight, band 1 at 24 dB/oct) before processing.".format(
@@ -278,6 +289,8 @@ def mix_findings(stems: Dict[str, Dict[str, Any]], roles: Dict[str, str]) -> Lis
                           "about {1} dB (or pull the rest down), and check the kick and snare lead the level hierarchy.".format(
                               round(-diff, 1), min(6, max(1, round(-diff))))))
 
+    out.extend(_hierarchy_findings(live, roles))
+
     kicks = [n for n in live if roles[n] == "kick"]
     basses = [n for n in live if roles[n] == "bass"]
     for k in kicks:
@@ -303,8 +316,52 @@ def mix_findings(stems: Dict[str, Dict[str, Any]], roles: Dict[str, str]) -> Lis
     return out
 
 
+FOREGROUND_ROLES = {"lead", "vox", "synth", "keys"}
+ANCHOR_ROLES = {"bass", "kick", "snare", "drums"}
+# Roles that are often meant to sit low (hats, shakers, risers), so the generic check skips them.
+HIERARCHY_SKIP = {"hat", "perc", "fx"}
+FOREGROUND_GAP_DB = 12.0
+GENERIC_GAP_DB = 18.0
+
+
+def _hierarchy_findings(live: Dict[str, Dict[str, Any]], roles: Dict[str, str]) -> List[Dict[str, str]]:
+    """Relative level checks that work even when track names say nothing about the role."""
+    out: List[Dict[str, str]] = []
+    anchors = [n for n in live if roles[n] in ANCHOR_ROLES]
+    flagged = set()
+    if anchors:
+        ref = max(anchors, key=lambda n: live[n]["rms_db"])
+        for n in sorted(live):
+            if roles[n] not in FOREGROUND_ROLES:
+                continue
+            gap = live[ref]["rms_db"] - live[n]["rms_db"]
+            if gap >= FOREGROUND_GAP_DB:
+                flagged.add(n)
+                out.append(_f(n, "level_hierarchy", "warn",
+                              "Sits {0} dB (rms) under {1}. A {2} usually lands within about 3-8 dB of the "
+                              "bass and drums; try the fader up about {3} dB and re-check.".format(
+                                  round(gap, 1), ref, roles[n], min(12, max(2, round(gap - 6))))))
+    if len(live) >= 3:
+        for n in sorted(live):
+            if n in flagged or roles[n] in HIERARCHY_SKIP:
+                continue
+            others = sorted(live[o]["rms_db"] for o in live if o != n)
+            mid = len(others) // 2
+            median = others[mid] if len(others) % 2 else (others[mid - 1] + others[mid]) / 2.0
+            gap = median - live[n]["rms_db"]
+            if gap >= GENERIC_GAP_DB:
+                out.append(_f(n, "level_hierarchy", "info",
+                              "Sits {0} dB (rms) under the typical track here, so it may be buried. If it should "
+                              "be heard, bring the fader up; if it is a background texture, mark it intentional "
+                              "with mixcheck_accept.".format(round(gap, 1))))
+    return out
+
+
 def build_report(stems: Dict[str, Dict[str, Any]], roles_override: Optional[Dict[str, str]],
-                 intent: Dict[str, Any], show_accepted: bool = False) -> Tuple[List[Dict[str, str]], int, Dict[str, str]]:
+                 intent: Dict[str, Any], show_accepted: bool = False,
+                 levels: str = "post") -> Tuple[List[Dict[str, str]], int, Dict[str, str]]:
+    """levels="post" (default) runs every rule; "pre" is a gain-staging pass on pre-fader levels and
+    skips the mix-wide balance rules, since pre-fader balance says nothing about the mix."""
     roles = {n: detect_role(n, roles_override) for n in stems}
     findings: List[Dict[str, str]] = []
     for n, m in stems.items():
@@ -312,7 +369,8 @@ def build_report(stems: Dict[str, Dict[str, Any]], roles_override: Optional[Dict
             findings.append(_f(n, "unreadable", "warn", "Could not analyze: {0}".format(m["error"])))
         else:
             findings.extend(stem_findings(n, m, roles[n]))
-    findings.extend(mix_findings(stems, roles))
+    if levels != "pre":
+        findings.extend(mix_findings(stems, roles))
     hidden = 0
     if not show_accepted:
         kept = []
@@ -397,13 +455,70 @@ def live_metrics(summary: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+UNITY_FADER = 0.85
+_DB_RE = re.compile(r"(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB", re.I)
+
+
+def fader_db(value: Optional[float], display: Optional[str] = None) -> Tuple[float, bool]:
+    """Fader gain in dB from Live's display text ("-3.2 dB", "-inf dB"); (dB, exact).
+
+    Without display text, approximate from the normalized value (0.85 = 0 dB, 1.0 = +6 dB,
+    roughly 40 dB per unit down to about -18 dB, steeper below) and report exact=False.
+    """
+    if display:
+        match = _DB_RE.search(str(display))
+        if match:
+            token = match.group(1).lower()
+            return (float("-inf") if token.endswith("inf") else float(token)), True
+    if value is None:
+        return 0.0, False
+    v = float(value)
+    if v <= 0.0:
+        return float("-inf"), False
+    if v >= 0.4:
+        return round(40.0 * (v - UNITY_FADER), 1), False
+    return round(-18.0 + 20.0 * math.log10(v / 0.4) * 2.0, 1), False
+
+
+def apply_fader(m: Dict[str, Any], gain_db: float) -> Dict[str, Any]:
+    """Shift a live metrics dict by the fader gain so the rules see post-fader levels.
+
+    Crest, correlation and band shape do not change. A fader at -inf makes the track silent.
+    """
+    out = dict(m)
+    out["pre_fader_peak_db"] = m["peak_db"]
+    out["fader_db"] = gain_db
+    if m.get("silent"):
+        return out
+    if gain_db == float("-inf"):
+        out["silent"] = True
+        return out
+    out["peak_db"] = round(m["peak_db"] + gain_db, 1)
+    out["rms_db"] = round(m["rms_db"] + gain_db, 1)
+    out["bands_db"] = {k: round(v + gain_db, 1) for k, v in m["bands_db"].items()}
+    if m.get("live"):
+        out["clipped_samples"] = 1 if out["peak_db"] >= -0.1 else 0
+    return out
+
+
 def format_live_report(stems: Dict[str, Dict[str, Any]], findings: List[Dict[str, str]], hidden: int,
-                       roles: Dict[str, str], seconds: float) -> str:
+                       roles: Dict[str, str], seconds: float, levels: str = "post") -> str:
     text = format_report(stems, findings, hidden, roles)
     text = text.replace("Mix check: {0} stem(s)".format(len(stems)),
                         "Live mix check: {0} track(s), {1:g}s of playback".format(len(stems), seconds), 1)
-    text += ("\n\nLive mode does not measure: narrow resonances, DC offset, or stereo content under 120 Hz "
-             "(bass_wide_low / wide_lows). Use analyze_stems on exported stems for those. Levels are "
-             "read after each track's devices but BEFORE its fader, so fader moves are not reflected "
-             "(exported stems are post-fader). Check a representative loud section.")
+    text += "\n\n" + LIVE_LIMITS_NOTE + " " + levels_note(levels)
     return text
+
+
+LIVE_LIMITS_NOTE = ("Live mode does not measure: narrow resonances, DC offset, or stereo content under 120 Hz "
+                    "(bass_wide_low / wide_lows). Use analyze_stems on exported stems for those.")
+
+
+def levels_note(levels: str) -> str:
+    if levels == "pre":
+        return ("Levels: PRE-fader (gain-staging pass). These are the levels after each track's devices, "
+                "before its fader, so they show clip/chain headroom; mix-balance rules are skipped. "
+                "Run again with levels=\"post\" for the mix.")
+    return ("Levels: post-fader. The analyzer reads after each track's devices and the fader gain is "
+            "added, so this matches what you hear and what goes to the stems. Use levels=\"pre\" for a "
+            "gain-staging pass.")
