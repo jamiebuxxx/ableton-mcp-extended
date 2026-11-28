@@ -16,6 +16,10 @@ logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("AbletonMCPServer")
 
+# Serializes all traffic with Live (re-entrant: connecting validates with send_command).
+_live_lock = threading.RLock()
+
+
 @dataclass
 class AbletonConnection:
     host: str
@@ -95,7 +99,15 @@ class AbletonConnection:
             raise Exception("No data received")
 
     def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Send a command to Ableton and return the response"""
+        """Send a command to Ableton and return the response.
+
+        Commands share one socket and Live handles them one at a time, so every send/receive
+        pair runs under _live_lock (a background analyze_song job and tool calls can overlap).
+        """
+        with _live_lock:
+            return self._send_command_locked(command_type, params)
+
+    def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
         if not self.sock and not self.connect():
             raise ConnectionError("Not connected to Ableton")
         
@@ -377,7 +389,12 @@ def _invalidate_external_plugin_cache() -> None:
         _external_plugin_cache["built_at"] = 0.0
 
 def get_ableton_connection():
-    """Get or create a persistent Ableton connection"""
+    """Get or create a persistent Ableton connection (thread-safe, see _live_lock)."""
+    with _live_lock:
+        return _get_ableton_connection_locked()
+
+
+def _get_ableton_connection_locked():
     global _ableton_connection
     
     if _ableton_connection is not None:
