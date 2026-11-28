@@ -201,6 +201,35 @@ Example mcp-config.json:
 
 </details>
 
+<details>
+<summary><strong>🎚️ Mix Check from Live Playback</strong></summary>
+
+
+The "MCP Mix Analyzer" Max for Live device (built by `max_device/build_analyzer.py`, 48 kHz and
+44.1 kHz versions) sits at the end of each track's chain and streams octave bands, mid/side level
+and peaks to the server over UDP port 9879. Copy the `.amxd` files to
+*User Library > Presets > Audio Effects > Max Audio Effect*, then:
+
+| Tool | What it does |
+|---|---|
+| `analyzer_setup(tracks="all", sample_rate=48000)` | Puts an analyzer on each track and sets its Track ID to the track number. |
+| `live_mixcheck(seconds=8, levels="post")` | Listens to the section that is playing now and reports EQ, dynamics, gain staging, stereo, level hierarchy, drums-forward and kick/bass findings. |
+| `analyze_song_start(start_bar, end_bar, slice_seconds=30)` | Plays the arrangement (default: bar 1 to the end of the last clip) in the background, in slices. Returns at once. |
+| `analyze_song_status()` / `analyze_song_report()` / `analyze_song_cancel()` | Progress, and a report with how consistently each finding shows up ("7 of 8 slices, bars 1-150"), per-track stats and balance per section. Playback, position and loop are restored afterwards. |
+| `suggest_roles()` | Guesses each track's role from its sound (bass, kick, hat, perc, pad/keys). Only a suggestion: nothing is changed. |
+| `mixcheck_accept(track, flag="*", role="")` | Marks a flag as intentional so later checks hide it, or sets a track's role. |
+
+Limits:
+- **Levels:** the analyzer reads after the devices and before the fader. By default the server adds
+  each fader's gain (`levels="post"`, what you hear). `levels="pre"` is a gain-staging pass on
+  clip/chain levels that skips the mix-balance rules. Muted tracks and group tracks are skipped.
+- **Not measured live:** narrow resonances, DC offset and stereo content under 120 Hz. Export stems
+  and use `analyze_stems` for those (needs `pip install -e ".[analysis]"` for numpy).
+- **One listener at a time:** only one MCP client should listen on UDP 9879, and a song run takes as
+  long as the range plays in real time.
+
+</details>
+
 ---
 
 ## Components Overview
