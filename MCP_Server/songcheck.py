@@ -564,12 +564,15 @@ class SongJob:
         outcome, reason = "done", ""
         try:
             if self.original.get("loop_enabled"):
-                self._send("set_arrangement_loop", {"enabled": False})
+                # Flag first: if the reply times out after Live applied it, finally still turns it back on.
                 self._loop_changed = True
+                self._send("set_arrangement_loop", {"enabled": False})
             start_beat, end_beat = self.meta["start_beat"], self.meta["end_beat"]
             self._send("set_song_time", {"time": start_beat})
             self._send("start_playback")
             pos, index, total_frames = start_beat, 0, 0
+            beats_per_second = self.meta.get("tempo", 120.0) / 60.0
+            last_poll = self._clock()
             while True:
                 slice_start, frames, t0, stop = pos, [], self._clock(), None
                 while True:
@@ -593,8 +596,16 @@ class SongJob:
                     if not transport.get("is_playing"):
                         stop = ("stopped_by_user", "you stopped playback at bar %d" % self._bar(new_pos))
                         break
+                    now = self._clock()
+                    expected = (now - last_poll) * beats_per_second
+                    last_poll = now
                     if new_pos + 0.01 < pos:
                         stop = ("stopped_by_user", "the playhead jumped from bar %d back to bar %d"
+                                % (self._bar(pos), self._bar(new_pos)))
+                        break
+                    # Far ahead of real-time playback (2x plus a bar of slack covers tempo changes).
+                    if new_pos - pos > 2.0 * expected + beats_per_bar(self.meta.get("num", 4), self.meta.get("denom", 4)):
+                        stop = ("stopped_by_user", "the playhead jumped from bar %d ahead to bar %d"
                                 % (self._bar(pos), self._bar(new_pos)))
                         break
                     pos = new_pos
@@ -612,7 +623,8 @@ class SongJob:
                     break
         except Exception as exc:  # reported through status/report; restore still runs
             outcome, reason = "error", "error: %s" % exc
-            self.error = str(exc)
+            with self._lock:
+                self.error = str(exc)
         finally:
             restore_errors = self._restore()
             with self._lock:

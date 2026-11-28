@@ -244,6 +244,36 @@ class TestStopping:
         job.run()
         assert job.state == "stopped_by_user" and "jumped" in job.reason
 
+    def test_playhead_jump_forward_ends_run(self):
+        live = FakeLive()
+        job = make_job(live)
+        real_listen = live.listen
+        calls = [0]
+
+        def listen(seconds, stop_event=None, return_frames=False):
+            out = real_listen(seconds, stop_event, return_frames)
+            calls[0] += 1
+            if calls[0] == 3:
+                live.time = 400.0  # user clicked far ahead
+            return out
+        job._listen = listen
+        job.run()
+        assert job.state == "stopped_by_user" and "ahead to bar 101" in job.reason
+
+    def test_loop_restored_when_disable_reply_is_lost(self):
+        live = FakeLive(loop=True)
+        job = make_job(live, end_bar=4)
+        real_send = live.send
+
+        def send(cmd, params=None):
+            out = real_send(cmd, params)
+            if cmd == "set_arrangement_loop" and params == {"enabled": False}:
+                raise RuntimeError("Timeout waiting for Ableton response")  # Live applied it anyway
+            return out
+        job._send = send
+        job.run()
+        assert job.state == "error" and live.loop
+
     def test_no_analyzer_data(self):
         live = FakeLive()
         live.send_frames = False
@@ -316,17 +346,26 @@ class TestServerTools:
         server._song_job["job"] = None
 
     def _patches(self, live, tmp):
+        """Fake Live and intent path; the server-built job also gets the fake clock, so the
+        instantly-advancing fake playhead reads as real-time playback."""
         conn = MagicMock()
         conn.send_command.side_effect = live.send
+        job_cls = server._import_songcheck().SongJob  # the copy the server actually uses
+        orig_init = job_cls.__init__
+
+        def init(job, *args, **kwargs):
+            kwargs.setdefault("clock", live.clock)
+            orig_init(job, *args, **kwargs)
         return (patch.object(server, "get_ableton_connection", return_value=conn),
                 patch.object(server, "_mixcheck_intent_path",
-                             return_value=__import__("pathlib").Path(tmp) / "intent.json"))
+                             return_value=__import__("pathlib").Path(tmp) / "intent.json"),
+                patch.object(job_cls, "__init__", init))
 
     def test_start_status_report(self):
         live = FakeLive(end_beat=8.0)  # 2 bars, 4 s: one slice
         with tempfile.TemporaryDirectory() as tmp:
-            p1, p2 = self._patches(live, tmp)
-            with p1, p2, patch.object(server._import_analyzer_link(), "listen", side_effect=live.listen):
+            p1, p2, p3 = self._patches(live, tmp)
+            with p1, p2, p3, patch.object(server._import_analyzer_link(), "listen", side_effect=live.listen):
                 text = server.analyze_song_start(None)
                 assert text.startswith("Song analysis started: bars 1-2")
                 server._song_job["job"].join(5.0)
@@ -345,8 +384,8 @@ class TestServerTools:
             (stop_event or release).wait(2.0)
             return out
         with tempfile.TemporaryDirectory() as tmp:
-            p1, p2 = self._patches(live, tmp)
-            with p1, p2, patch.object(server._import_analyzer_link(), "listen", side_effect=slow_listen):
+            p1, p2, p3 = self._patches(live, tmp)
+            with p1, p2, p3, patch.object(server._import_analyzer_link(), "listen", side_effect=slow_listen):
                 assert server.analyze_song_start(None).startswith("Song analysis started")
                 assert server.analyze_song_start(None).startswith("analyze_song is running")
                 assert "is running" in server.live_mixcheck(None, seconds=1)
@@ -373,7 +412,7 @@ class TestServerTools:
         live.send = lambda cmd, params=None: (
             {"track_count": 0} if cmd == "get_session_info" else {"transport": {}, "tracks": []})
         with tempfile.TemporaryDirectory() as tmp:
-            p1, p2 = self._patches(live, tmp)
-            with p1, p2:
+            p1, p2, p3 = self._patches(live, tmp)
+            with p1, p2, p3:
                 assert server.analyze_song_start(None).startswith("Cannot analyze the song: No arrangement clips")
         assert server._song_job["job"] is previous  # a failed start never replaces the last run

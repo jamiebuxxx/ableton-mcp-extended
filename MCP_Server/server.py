@@ -1660,6 +1660,8 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
     Play the section you want to check first, then call this. Each device reports octave-band
     levels, mid/side level and peak, tagged with its "Track ID" parameter. Returns one summary
     per Track ID (mean levels, side-minus-mid, correlation, peak). `port` 0 = default (9879).
+    While analyze_song is running it owns the default port, so this refuses unless you give
+    another port.
     """
     try:
         busy = _song_job_busy_message()
@@ -1713,7 +1715,8 @@ _ANALYZER_URI = "query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:
 def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, replace: bool = False) -> str:
     """Put an "MCP Mix Analyzer" on tracks and give each a Track ID equal to its track number.
 
-    Run this once per session, then play the section and call live_mixcheck. The device is
+    Run this once per session, then play a section and call live_mixcheck, or run
+    analyze_song_start for the whole arrangement. The device is
     added at the end of each track's chain (so it hears the track after its instrument and
     effects) and passes audio through untouched.
 
@@ -1869,9 +1872,11 @@ def analyze_song_start(ctx: Context, start_bar: int = 0, end_bar: int = 0, slice
 
     Returns at once. Poll analyze_song_status for progress, then analyze_song_report for the
     findings (with how consistently each one shows up, per-track stats over the bars where the
-    track plays, and how the drums-vs-rest balance moves between sections). analyze_song_cancel
-    stops early; stopping playback in Live also ends the run with a partial report. Afterwards
-    playback, position and the arrangement loop are put back as they were. Needs analyzer_setup.
+    track plays, and how the drums-vs-rest balance moves between sections). Playback is real
+    time, so a run takes as long as the range plays. analyze_song_cancel stops early; stopping
+    playback in Live or moving the playhead also ends the run with a partial report. If the
+    arrangement loop is on it is switched off for the run. Afterwards playback, position and the
+    loop are put back as they were. Muted tracks are skipped. Needs analyzer_setup.
 
     Parameters:
     - start_bar: First bar (1-based). 0 = bar 1.
@@ -1966,10 +1971,14 @@ def analyze_song_cancel(ctx: Context) -> str:
 def suggest_roles(ctx: Context, seconds: float = 8.0) -> str:
     """Guess each track's role from how it sounds, for you to confirm. Changes nothing.
 
-    Uses the last analyze_song run when there is one (the most reliable source); otherwise listens
-    to the analyzers for `seconds` while you play a representative section. Low sustained mono
-    reads as bass, low spiky as kick, high spiky as hat, mid sustained as pad/keys. Confirm a
-    guess with mixcheck_accept(track=..., role=...); nothing is assigned automatically.
+    Uses the slices of the last analyze_song run when there are any (even a partial run; the most
+    reliable source); otherwise listens to the analyzers for `seconds` while you play a
+    representative section. Low sustained mono reads as bass, low spiky as kick, high spiky as
+    hat, mid spiky as perc, mid sustained as pad/keys; tracks with no clear profile get no guess.
+    Confirm a guess with mixcheck_accept(track=..., role=...); nothing is assigned automatically.
+
+    Parameters:
+    - seconds: Listening time (0.5-30) when there is no analyze_song run to use.
     """
     try:
         sc = _import_songcheck()
@@ -2016,8 +2025,8 @@ def mixcheck_accept(ctx: Context, track: str, flag: str = "*", role: str = "") -
     - flag: Flag id to accept (e.g. not_mono, harsh, mud, resonance, over_compressed); "*" accepts all
       flags for that track.
     - role: Optional. Set the track's role (kick, snare, clap, hat, tom, perc, drums, bass, pad, lead, keys,
-      vox, synth, fx, guitar, strings, other) when its name does not make it obvious. When given,
-      only the role is set and no flag is accepted.
+      vox, synth, fx, guitar, strings, other) when its name does not make it obvious (suggest_roles
+      proposes roles from the sound). When given, only the role is set and no flag is accepted.
     """
     try:
         mc = _import_mixcheck()
