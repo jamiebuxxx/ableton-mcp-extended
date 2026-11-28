@@ -57,6 +57,14 @@ class TestSummary:
         frame = al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args(1, -120.0)[:11] + [-120.0, -120.0, -120.0, -120.0]})
         assert al.summarize([frame])[1]["correlation"] is None
 
+    def test_sample_rate_mismatch_flag(self):
+        ok = al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args() + [48000, 48000]})
+        bad = al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args() + [48000, 44100]})
+        assert al.summarize([ok])[1]["rate_mismatch"] is False
+        assert al.summarize([bad])[1]["rate_mismatch"] is True
+        old = al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args()})  # 15-value packets still parse
+        assert al.summarize([old])[1]["rate_mismatch"] is False
+
     def test_groups_by_track(self):
         frames = [al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args(t)}) for t in (1, 2, 2)]
         out = al.summarize(frames)

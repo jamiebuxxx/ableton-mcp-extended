@@ -1649,6 +1649,10 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
             lines.append("Track ID %d  mid %.1f dB  side-mid %.1f dB  corr %s  peak %.1f dB" % (
                 track_id, t["mid_db"], t["side_minus_mid_db"], corr, t["peak_db"]))
             lines.append("  " + bands)
+            if t.get("rate_mismatch"):
+                lines.append("  WARNING: this device was built for %d Hz but Live runs at %d Hz - band centers are off. "
+                             "Load the matching 'MCP Mix Analyzer%s' build." % (
+                                 t["built_for_hz"], t["live_hz"], "" if t["live_hz"] == 48000 else " 44k"))
         return "\n".join(lines)
     except Exception as e:
         logger.error("analyzer_listen failed: %s", e)

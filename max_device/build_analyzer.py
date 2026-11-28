@@ -4,7 +4,7 @@ The device passes audio through untouched and, every 100 ms, sends one UDP packe
 127.0.0.1:9879 (Max's udpsend wraps it as OSC) with the address "/mcp_mix" and these values:
 
     track_id, band_31 .. band_16k (10 octave bands of the mid signal, dBFS RMS),
-    mid_db, side_db, peak_l_db, peak_r_db
+    mid_db, side_db, peak_l_db, peak_r_db, built_for_hz, live_hz
 
 `track_id` comes from a "Track ID" parameter, which Claude sets through AbletonMCP so the
 receiver can tell devices apart. Correlation is derived from mid/side: (M^2-S^2)/(M^2+S^2).
@@ -71,7 +71,7 @@ class Patch:
         self.lines.append({"patchline": {"source": [src, src_out], "destination": [dst, dst_in]}})
 
 
-def build_patcher(template_top: dict) -> dict:
+def build_patcher(template_top: dict, sample_rate: float = SAMPLE_RATE) -> dict:
     p = Patch()
     sig = "signal"
 
@@ -98,14 +98,14 @@ def build_patcher(template_top: dict) -> dict:
     band_filters = []
     for i in range(BAND_COUNT):
         freq = BASE_FREQ * 2 ** i
-        coeffs = " ".join("%.9g" % c for c in bandpass_coefficients(freq, BAND_Q, SAMPLE_RATE))
+        coeffs = " ".join("%.9g" % c for c in bandpass_coefficients(freq, BAND_Q, sample_rate))
         filt = p.newobj("biquad~ " + coeffs, 2, 1, [sig], 200 + i * 150, 150, 140)
         p.connect(mid, 0, filt, 0)
         band_filters.append(filt)
 
     # one measurement chain per value: average~ rms -> snapshot~ -> atodb -> pack
-    pack_args = "0 " + " ".join(["0."] * (BAND_COUNT + 4))
-    pack_inlets = BAND_COUNT + 5
+    pack_args = "0 " + " ".join(["0."] * (BAND_COUNT + 4)) + " %d 0" % int(sample_rate)
+    pack_inlets = BAND_COUNT + 7
     trigger = p.newobj("t b b", 1, 2, ["bang", "bang"], 700, 200, 50)
     metro = p.newobj("metro %d @active 1" % INTERVAL_MS, 2, 1, ["bang"], 700, 160, 130)
     p.connect(metro, 0, trigger, 0)
@@ -136,6 +136,12 @@ def build_patcher(template_top: dict) -> dict:
     for snap, _ in snapshots:
         p.connect(trigger, 1, snap, 0)
     p.connect(trigger, 0, pack, 0)
+
+    # live sample rate -> last pack inlet (cold); lets the receiver spot a build/session mismatch
+    loadbang = p.newobj("loadbang", 1, 1, ["bang"], 900, 20, 60)
+    dsp = p.newobj("dspstate~", 1, 4, ["int", "float", "int", "int"], 900, 60, 70)
+    p.connect(loadbang, 0, dsp, 0)
+    p.connect(dsp, 1, pack, pack_inlets - 1)
 
     prepend = p.newobj("prepend " + ADDRESS, 1, 1, [""], 30, 400, 130)
     udp = p.newobj("udpsend 127.0.0.1 %d" % PORT, 1, 0, [], 30, 440, 170)
@@ -184,11 +190,15 @@ def load_template_top(user_library: str) -> dict:
     return json.loads(info["json"])["patcher"]
 
 
-def build(user_library: str) -> bytes:
+VARIANTS = {48000: DEVICE_NAME, 44100: DEVICE_NAME + " 44k"}
+
+
+def build(user_library: str, sample_rate: float = SAMPLE_RATE) -> bytes:
     top = load_template_top(user_library)
-    patcher = {"patcher": build_patcher(top)}
+    patcher = {"patcher": build_patcher(top, sample_rate)}
     text = json.dumps(patcher, indent="\t")
-    return amxd.build_amxd(text, DEVICE_NAME + ".amxd", "audio_effect")
+    name = VARIANTS.get(int(sample_rate), "%s %dk" % (DEVICE_NAME, int(sample_rate) // 1000))
+    return amxd.build_amxd(text, name + ".amxd", "audio_effect")
 
 
 if __name__ == "__main__":
@@ -197,7 +207,8 @@ if __name__ == "__main__":
         library = os.path.expanduser("~/mnt/User Library")
     out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
     os.makedirs(out_dir, exist_ok=True)
-    target = os.path.join(out_dir, DEVICE_NAME + ".amxd")
-    with open(target, "wb") as handle:
-        handle.write(build(library))
-    print("wrote", target)
+    for rate, name in VARIANTS.items():
+        target = os.path.join(out_dir, name + ".amxd")
+        with open(target, "wb") as handle:
+            handle.write(build(library, rate))
+        print("wrote", target)

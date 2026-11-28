@@ -79,6 +79,8 @@ def packet_to_frame(message: Dict[str, object]) -> Optional[Dict[str, object]]:
         "side_db": clamp(args[12]),
         "peak_l_db": clamp(args[13]),
         "peak_r_db": clamp(args[14]),
+        "built_for_hz": int(args[15]) if len(args) > 15 else None,
+        "live_hz": int(args[16]) if len(args) > 16 and args[16] else None,
     }
 
 
@@ -101,8 +103,13 @@ def summarize(frames: List[Dict[str, object]]) -> Dict[int, Dict[str, object]]:
         # At the floor (silence) correlation is undefined; report None instead of a misleading 0.
         silent = mid <= FLOOR_DB + 1.0 and side <= FLOOR_DB + 1.0
         correlation = None if silent else (m2 - s2) / (m2 + s2)
+        built = group[-1].get("built_for_hz")
+        live = group[-1].get("live_hz")
         result[track_id] = {
             "frames": len(group),
+            "built_for_hz": built,
+            "live_hz": live,
+            "rate_mismatch": bool(built and live and abs(built - live) > 1),
             "bands_db": bands,
             "mid_db": mid,
             "side_db": side,
