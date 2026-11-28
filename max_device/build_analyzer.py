@@ -13,6 +13,7 @@ Usage:  python3 max_device/build_analyzer.py [output_dir]
 """
 import copy
 import json
+import math
 import os
 import sys
 from typing import Dict, List, Tuple
@@ -25,8 +26,21 @@ PORT = 9879
 ADDRESS = "/mcp_mix"
 BAND_COUNT = 10
 BASE_FREQ = 31.25  # 31.25 Hz * 2^9 = 16 kHz
+BAND_Q = 1.4
+SAMPLE_RATE = float(os.environ.get('MCP_ANALYZER_SR', 48000))  # coefficients are baked for this rate
 INTERVAL_MS = 100
 AVERAGE_SAMPLES = 4410  # about 100 ms at 44.1 kHz
+
+
+def bandpass_coefficients(freq: float, q: float, sample_rate: float) -> Tuple[float, float, float, float, float]:
+    """RBJ constant-0-dB-peak bandpass as Max biquad~ arguments (a0 a1 a2 b1 b2).
+
+    biquad~ computes y[n] = a0*x[n] + a1*x[n-1] + a2*x[n-2] - b1*y[n-1] - b2*y[n-2].
+    """
+    w0 = 2 * math.pi * freq / sample_rate
+    alpha = math.sin(w0) / (2 * q)
+    norm = 1 + alpha
+    return (alpha / norm, 0.0, -alpha / norm, -2 * math.cos(w0) / norm, (1 - alpha) / norm)
 
 
 class Patch:
@@ -78,10 +92,16 @@ def build_patcher(template_top: dict) -> dict:
     p.connect(add, 0, mid, 0)
     p.connect(sub, 0, side, 0)
 
-    # 10 octave bands of the mid signal
-    bank = p.newobj("fffb~ %d @basefreq %s @ratio 2 @q 1.4" % (BAND_COUNT, BASE_FREQ),
-                    2, BAND_COUNT, [sig] * BAND_COUNT, 200, 150, 260)
-    p.connect(mid, 0, bank, 0)
+    # 10 octave bands of the mid signal: one biquad~ bandpass per band, with RBJ coefficients
+    # computed here for SAMPLE_RATE (0 dB gain at the centre, 6 dB/oct skirts both sides).
+    # fffb~ only produced four bands and reson~ leaked about -9 dB in its stopband, so neither is used.
+    band_filters = []
+    for i in range(BAND_COUNT):
+        freq = BASE_FREQ * 2 ** i
+        coeffs = " ".join("%.9g" % c for c in bandpass_coefficients(freq, BAND_Q, SAMPLE_RATE))
+        filt = p.newobj("biquad~ " + coeffs, 2, 1, [sig], 200 + i * 150, 150, 140)
+        p.connect(mid, 0, filt, 0)
+        band_filters.append(filt)
 
     # one measurement chain per value: average~ rms -> snapshot~ -> atodb -> pack
     pack_args = "0 " + " ".join(["0."] * (BAND_COUNT + 4))
@@ -92,7 +112,7 @@ def build_patcher(template_top: dict) -> dict:
     pack = p.newobj("pack " + pack_args, pack_inlets, 1, [""], 30, 360, 640)
 
     snapshots: List[Tuple[str, int]] = []
-    sources: List[Tuple[str, int]] = [(bank, i) for i in range(BAND_COUNT)] + [(mid, 0), (side, 0)]
+    sources: List[Tuple[str, int]] = [(f, 0) for f in band_filters] + [(mid, 0), (side, 0)]
     for i, (src, outlet) in enumerate(sources):
         x = 30 + i * 52
         avg = p.newobj("average~ %d rms" % AVERAGE_SAMPLES, 2, 1, [sig], x, 220, 52)
