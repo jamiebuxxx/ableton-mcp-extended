@@ -244,3 +244,52 @@ class TestCleanupHelpers:
             picked = sorted(p.name for p in mc.stems_to_cleanup(d, stems))
             assert picked == ["Good.wav"]
 
+
+
+class TestLiveMetrics:
+    """Live analyzer summaries run through the same rules as exported stems."""
+
+    @staticmethod
+    def _summary(bands, mid=-20.0, side=-60.0, peak=-8.0, corr=0.99):
+        return {"bands_db": bands, "mid_db": mid, "side_db": side, "side_minus_mid_db": side - mid,
+                "correlation": corr, "peak_db": peak}
+
+    def test_shape_matches_stem_metrics(self):
+        m = mc.live_metrics(self._summary([-40.0] * 10))
+        assert set(m["bands_db"]) == {"31.5", "63.0", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"}
+        assert m["silent"] is False and m["stereo"]["low_side_mid_db"] == -120.0
+
+    def test_silent_track(self):
+        m = mc.live_metrics(self._summary([-120.0] * 10, mid=-120.0, side=-120.0, peak=-120.0, corr=None))
+        assert m["silent"] is True
+        assert mc.stem_findings("x", m, "other") == []
+
+    def test_rms_uses_mid_and_side_power(self):
+        m = mc.live_metrics(self._summary([-40.0] * 10, mid=-20.0, side=-20.0))
+        assert abs(m["rms_db"] - (-17.0)) < 0.1  # two equal powers add 3 dB
+
+    def test_hot_peak_and_clipping(self):
+        hot = mc.live_metrics(self._summary([-30.0] * 10, peak=-0.5))
+        clipped = mc.live_metrics(self._summary([-30.0] * 10, peak=0.0))
+        assert not mc.live_metrics(self._summary([-30.0] * 10))["clipped_samples"]
+        assert clipped["clipped_samples"] == 1
+        assert any(f["flag"] == "peak_hot" for f in mc.stem_findings("synth", hot, "synth"))
+        assert any(f["flag"] == "clipping" for f in mc.stem_findings("synth", clipped, "synth"))
+
+    def test_wide_kick_is_flagged(self):
+        wide = mc.live_metrics(self._summary([-30.0] * 10, mid=-20.0, side=-24.0, corr=0.4))
+        assert any(f["flag"] == "not_mono" for f in mc.stem_findings("kick", wide, "kick"))
+
+    def test_bass_heavy_pad_needs_low_cut(self):
+        bands = [-60.0, -20.0, -22.0, -30.0, -40.0, -50.0, -55.0, -60.0, -70.0, -80.0]
+        m = mc.live_metrics(self._summary(bands))
+        assert any(f["flag"] == "low_cut_needed" for f in mc.stem_findings("pad", m, "pad"))
+
+    def test_report_through_build_report(self):
+        stems = {"kick": mc.live_metrics(self._summary([-30.0] * 10, mid=-25.0)),
+                 "pad": mc.live_metrics(self._summary([-30.0] * 10, mid=-10.0))}
+        findings, hidden, roles = mc.build_report(stems, None, {})
+        text = mc.format_live_report(stems, findings, hidden, roles, 8.0)
+        assert text.startswith("Live mix check: 2 track(s), 8s of playback")
+        assert "analyze_stems" in text
+        assert any(f["flag"] == "drums_back" for f in findings)

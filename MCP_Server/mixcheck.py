@@ -351,3 +351,58 @@ def format_report(stems: Dict[str, Dict[str, Any]], findings: List[Dict[str, str
         lines.append("")
         lines.append("({0} flag(s) hidden because you marked them intentional.)".format(hidden))
     return "\n".join(lines)
+
+
+# --- live analysis ------------------------------------------------------------
+
+# Band keys used by the stem analysis (mixanalysis.octave_band_db), in analyzer band order.
+LIVE_BAND_KEYS = ["31.5", "63.0", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"]
+SILENT_DB = -100.0
+
+
+def live_metrics(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert one analyzer_link.summarize() entry into the metrics dict the stem rules expect.
+
+    The live device reports octave bands of the mid signal, mid/side level and L/R peak, so a
+    few stem measurements are approximated or unavailable:
+      - rms is derived from mid and side power (rms of L/R = sqrt(M^2 + S^2)),
+      - clipping is inferred from a peak at or above -0.1 dBFS,
+      - dc offset, narrow resonances and the under-120 Hz stereo measurement are not available
+        (the rules that need them simply do not fire).
+    """
+    mid, side = float(summary["mid_db"]), float(summary["side_db"])
+    power = 10 ** (mid / 10.0) + 10 ** (side / 10.0)
+    rms_db = 10.0 * math.log10(power) if power > 0 else -120.0
+    peak_db = float(summary["peak_db"])
+    silent = max(mid, side) <= SILENT_DB
+    mono_loss = (mid - rms_db) if not silent else 0.0
+    corr = summary.get("correlation")
+    return {
+        "live": True,
+        "is_mono_file": False,
+        "peak_db": round(peak_db, 1),
+        "rms_db": round(rms_db, 1),
+        "crest_db": round(peak_db - rms_db, 1) if not silent else 0.0,
+        "clipped_samples": 1 if peak_db >= -0.1 else 0,
+        "dc_offset": 0.0,
+        "silent": silent,
+        "bands_db": {k: round(float(v), 1) for k, v in zip(LIVE_BAND_KEYS, summary["bands_db"])},
+        "resonances": [],
+        "stereo": {
+            "correlation": round(float(corr), 3) if corr is not None else 1.0,
+            "side_mid_db": round(float(summary["side_minus_mid_db"]), 1),
+            "low_side_mid_db": -120.0,  # not measured live
+            "mono_loss_db": round(mono_loss, 1),
+        },
+    }
+
+
+def format_live_report(stems: Dict[str, Dict[str, Any]], findings: List[Dict[str, str]], hidden: int,
+                       roles: Dict[str, str], seconds: float) -> str:
+    text = format_report(stems, findings, hidden, roles)
+    text = text.replace("Mix check: {0} stem(s)".format(len(stems)),
+                        "Live mix check: {0} track(s), {1:g}s of playback".format(len(stems), seconds), 1)
+    text += ("\n\nLive mode does not measure: narrow resonances, DC offset, or stereo content under 120 Hz "
+             "(bass_wide_low / wide_lows). Use analyze_stems on exported stems for those. Levels are "
+             "post-fader on a short window, so check a representative loud section.")
+    return text
