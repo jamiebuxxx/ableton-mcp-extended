@@ -1496,6 +1496,11 @@ def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "")
                 failures.append("Track {0}: {1}".format(r["track_number"], e))
         applied_result = dict(result)
         applied_result["renames"] = done
+        # Show flags under the names the tracks now have
+        new_names = {r["track_number"]: r["display"] for r in done}
+        applied_result["flags"] = [
+            dict(f, name=new_names.get(f["track_number"], f["name"])) for f in result["flags"]
+        ]
         report = hyg.format_report(applied_result, applied={"count": len(done)})
         if failures:
             report += "\nFAILED:\n  " + "\n  ".join(failures)

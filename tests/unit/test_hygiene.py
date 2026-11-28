@@ -169,3 +169,12 @@ class TestHygieneTool:
             session_hygiene(MagicMock(), apply=True)
             renames = [c[1] for c in calls if c[0] == "set_track_name"]
             assert renames == [{"track_index": 1, "name": "Long_Reverb"}]
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_apply_report_shows_new_names_in_flags(self, mock_conn):
+        with tempfile.TemporaryDirectory() as tmp:
+            tracks = [_track(1, "dfam kick", devices=0, clips=0)]
+            mock_conn.return_value, _ = _fake_live(tracks, file_path=str(Path(tmp) / "p" / "s.als"))
+            result = session_hygiene(MagicMock(), apply=True)
+            assert "Track 1 'DFAM_kick': no devices and no clips" in result
+            assert "Track 1 'dfam kick': no devices" not in result
