@@ -208,6 +208,11 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
             logger.info("Disconnecting from Ableton on shutdown")
             _ableton_connection.disconnect()
             _ableton_connection = None
+        job = _song_job.get("job")
+        if job is not None and job.is_running():
+            logger.info("Cancelling analyze_song so Live's transport is restored")
+            job.cancel()
+            job.join(10.0)
         _invalidate_external_plugin_cache()
         logger.info("AbletonMCP server shut down")
 
@@ -303,6 +308,15 @@ def _import_analyzer_link():
     except ImportError:
         from MCP_Server import analyzer_link
     return analyzer_link
+
+
+def _import_songcheck():
+    """Return the songcheck module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import songcheck
+    except ImportError:
+        from MCP_Server import songcheck
+    return songcheck
 
 
 def _import_snapshots():
@@ -1689,6 +1703,7 @@ def _song_job_busy_message() -> str:
 
 
 _song_job: Dict[str, Any] = {"job": None}
+_song_job_start_lock = threading.Lock()  # one analyze_song at a time, even if two starts race
 
 
 _ANALYZER_URI = "query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:MCP%20Mix%20Analyzer{suffix}.amxd"
@@ -1840,6 +1855,111 @@ def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = Fals
     except Exception as e:
         logger.error("live_mixcheck failed: %s", e)
         return "Error running live mix check: %s" % e
+
+
+def _song_send(command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    """Live command for the analyze_song worker (serialized by _live_lock)."""
+    return get_ableton_connection().send_command(command_type, params)
+
+
+@mcp.tool()
+def analyze_song_start(ctx: Context, start_bar: int = 0, end_bar: int = 0, slice_seconds: float = 30.0,
+                       include_groups: bool = False, levels: str = "post") -> str:
+    """Mix check of the whole arrangement: plays it and listens in slices, in the background.
+
+    Returns at once. Poll analyze_song_status for progress, then analyze_song_report for the
+    findings (with how consistently each one shows up, per-track stats over the bars where the
+    track plays, and how the drums-vs-rest balance moves between sections). analyze_song_cancel
+    stops early; stopping playback in Live also ends the run with a partial report. Afterwards
+    playback, position and the arrangement loop are put back as they were. Needs analyzer_setup.
+
+    Parameters:
+    - start_bar: First bar (1-based). 0 = bar 1.
+    - end_bar: Last bar, inclusive. 0 = end of the last arrangement clip.
+    - slice_seconds: Length of each analysis slice (5-120 s, default 30).
+    - include_groups: Also analyze group tracks (off by default so a group and its children are
+      not counted twice).
+    - levels: "post" (default) adds each track's fader gain; "pre" is a gain-staging pass on
+      pre-fader levels with the mix-balance rules skipped.
+    """
+    try:
+        levels = str(levels).strip().lower()
+        if levels not in ("post", "pre"):
+            return 'levels must be "post" or "pre".'
+        with _song_job_start_lock:
+            return _start_song_job(start_bar, end_bar, slice_seconds, include_groups, levels)
+    except Exception as e:
+        logger.error("analyze_song_start failed: %s", e)
+        return "Error starting song analysis: %s" % e
+
+
+def _start_song_job(start_bar, end_bar, slice_seconds, include_groups, levels) -> str:
+    busy = _song_job_busy_message()
+    if busy:
+        return busy
+    sc = _import_songcheck()
+    mc = _import_mixcheck()
+    link = _import_analyzer_link()
+    intent_path = _mixcheck_intent_path(mc)
+    intent = mc.load_intent(intent_path)
+    job = sc.SongJob(_song_send, link.listen, link.summarize, start_bar=start_bar, end_bar=end_bar,
+                     slice_seconds=slice_seconds, include_groups=include_groups, levels=levels,
+                     roles_override=intent.get("roles"))
+    meta = job.prepare()
+    if "error" in meta:
+        return "Cannot analyze the song: " + meta["error"]
+    job.meta["intent_path"] = str(intent_path)
+    _song_job["job"] = job
+    job.start()
+    return sc.format_plan(meta, job.slice_seconds, levels)
+
+
+@mcp.tool()
+def analyze_song_status(ctx: Context) -> str:
+    """Progress of the current (or last) analyze_song run: bar, slice n/N, time left and a
+    one-line summary per finished slice. Does not talk to Live."""
+    job = _song_job.get("job")
+    if job is None:
+        return "No song analysis has run yet. Start one with analyze_song_start."
+    return _import_songcheck().format_status(job.status())
+
+
+@mcp.tool()
+def analyze_song_report(ctx: Context, show_accepted: bool = False) -> str:
+    """Report for the current (or last) analyze_song run; partial while it is still running.
+
+    Parameters:
+    - show_accepted: If True, also show the flags you marked as intentional.
+    """
+    try:
+        job = _song_job.get("job")
+        if job is None:
+            return "No song analysis has run yet. Start one with analyze_song_start."
+        sc = _import_songcheck()
+        mc = _import_mixcheck()
+        intent = mc.load_intent(Path(job.meta["intent_path"]))  # re-read: accepts made since the start apply
+        text = sc.format_song_report(job.result(), intent, intent.get("roles"), show_accepted)
+        if job.error:
+            text += "\n\nThe run failed: " + job.error
+        return text
+    except Exception as e:
+        logger.error("analyze_song_report failed: %s", e)
+        return "Error building the song report: %s" % e
+
+
+@mcp.tool()
+def analyze_song_cancel(ctx: Context) -> str:
+    """Stop a running analyze_song. Playback, position and the loop are restored; the slices
+    recorded so far stay available in analyze_song_report."""
+    job = _song_job.get("job")
+    if job is None or not job.is_running():
+        return "No song analysis is running."
+    job.cancel()
+    job.join(5.0)
+    if job.is_running():
+        return "Cancel requested; the run is still winding down. Check analyze_song_status in a moment."
+    return "Cancelled at bar %d with %d slice(s) recorded; Live restored. See analyze_song_report." % (
+        job.status()["bar"], len(job.slices))
 
 
 @mcp.tool()

@@ -8,10 +8,17 @@ turns those slices into:
     (median/spread of band levels, median rms and crest, max peak, first/last active bar),
   - findings with consistency ("flagged in 7 of 8 slices, bars 1-150"),
   - the drums-vs-rest balance per slice, with the sections that depart from the song's norm.
+
+SongJob runs the playback itself in a background thread so the MCP calls stay short:
+start -> poll status -> report, with cancel. Live commands go through the injected `send`
+(the server's connection serializes them); every change to the transport is undone in a
+finally block.
 """
 import math
 import statistics
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def _import_mixcheck():
@@ -428,4 +435,284 @@ def format_song_report(result: Dict[str, Any], intent: Dict[str, Any],
         lines.extend(notes)
     lines.append("")
     lines.append(mc.LIVE_LIMITS_NOTE + " " + mc.levels_note(levels))
+    return "\n".join(lines)
+
+
+# --- the background job -------------------------------------------------------
+
+RUNNING_STATES = ("preparing", "running")
+MIN_SLICE_SECONDS = 5.0
+MAX_SLICE_SECONDS = 120.0
+
+
+class SongJob:
+    """Play a bar range of the arrangement and record analyzer slices.
+
+    send(command, params) -> dict    a Live command (serialized by the caller's connection)
+    listen(seconds, stop_event=, return_frames=) -> dict   analyzer_link.listen
+    summarize(frames) -> {track_id: summary}               analyzer_link.summarize
+    """
+
+    def __init__(self, send: Callable[..., Dict[str, Any]], listen: Callable[..., Dict[str, Any]],
+                 summarize: Callable[[List[Dict[str, Any]]], Dict[int, Dict[str, Any]]],
+                 start_bar: int = 0, end_bar: int = 0, slice_seconds: float = 30.0,
+                 include_groups: bool = False, levels: str = "post", chunk_seconds: float = 5.0,
+                 roles_override: Optional[Dict[str, str]] = None,
+                 clock: Callable[[], float] = time.monotonic):
+        self._send, self._listen, self._summarize, self._clock = send, listen, summarize, clock
+        self.request = {"start_bar": start_bar, "end_bar": end_bar}
+        self.slice_seconds = max(MIN_SLICE_SECONDS, min(float(slice_seconds), MAX_SLICE_SECONDS))
+        self.chunk_seconds = max(0.5, min(float(chunk_seconds), self.slice_seconds))
+        self.include_groups = include_groups
+        self.levels = levels
+        self.roles_override = roles_override or {}
+        self.meta: Dict[str, Any] = {}
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self.state = "preparing"
+        self.reason = ""
+        self.error = ""
+        self.slices: List[Dict[str, Any]] = []
+        self.skipped: List[str] = []
+        self.notes: List[str] = []
+        self.position_beat = 0.0
+        self.started_at: Optional[float] = None
+        self.finished_at: Optional[float] = None
+        self.original: Dict[str, Any] = {}
+        self._loop_changed = False
+
+    # -- setup (runs in the calling tool, so problems are reported straight away) --
+    def prepare(self) -> Dict[str, Any]:
+        session = self._send("get_session_info")
+        arrangement = self._send("get_arrangement_info", {"track_index": -1})
+        rng = song_range(arrangement, self.request["start_bar"], self.request["end_bar"])
+        if "error" in rng:
+            self.state, self.error = "error", rng["error"]
+            return rng
+        transport = arrangement.get("transport", {})
+        self.original = {
+            "is_playing": bool(transport.get("is_playing")),
+            "time": float(transport.get("current_time", 0.0) or 0.0),
+            "loop_enabled": bool(transport.get("loop_enabled")),
+            "loop_start": transport.get("loop_start"),
+            "loop_length": transport.get("loop_length"),
+        }
+        states: Dict[int, Dict[str, Any]] = {}
+        for i in range(int(session.get("track_count", 0))):
+            info = self._send("get_track_info", {"track_index": i})
+            states[i + 1] = {"name": info.get("name") or "track_%d" % (i + 1), "mute": bool(info.get("mute")),
+                             "solo": bool(info.get("solo")), "is_group": bool(info.get("is_group_track"))}
+        tempo = float(transport.get("tempo") or session.get("tempo") or 120.0)
+        est = estimate_seconds(rng["start_beat"], rng["end_beat"], tempo)
+        self.meta = dict(rng, tempo=tempo, estimated_seconds=est,
+                         estimated_slices=max(1, int(math.ceil(est / self.slice_seconds - 1e-9))),
+                         states=states, track_count=len(states),
+                         soloed=[st["name"] for st in states.values() if st["solo"]])
+        self.position_beat = rng["start_beat"]
+        return self.meta
+
+    # -- lifecycle --
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self.run, name="analyze_song", daemon=True)
+        self._thread.start()
+
+    def cancel(self) -> None:
+        self._stop.set()
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def is_running(self) -> bool:
+        return self.state in RUNNING_STATES
+
+    def _bar(self, beat: float) -> int:
+        return beat_to_bar(beat, self.meta.get("num", 4), self.meta.get("denom", 4))
+
+    def _transport(self) -> Dict[str, Any]:
+        # get_arrangement_info for one track is the cheapest call that returns the transport.
+        return self._send("get_arrangement_info", {"track_index": 0}).get("transport", {})
+
+    def _record_slice(self, index: int, start_beat: float, end_beat: float, seconds: float,
+                      frames: List[Dict[str, Any]]) -> None:
+        mc = _import_mixcheck()
+        summaries = self._summarize(frames)
+        states = self.meta["states"]
+        faders: Dict[int, Tuple[float, bool]] = {}
+        for track_id in summaries:
+            st = states.get(track_id, {})
+            if st.get("mute") or (st.get("is_group") and not self.include_groups):
+                continue
+            try:
+                vol = self._send("get_track_volume", {"track_index": track_id - 1})
+                faders[track_id] = mc.fader_db(vol.get("volume"), vol.get("volume_display"))
+            except Exception:
+                faders[track_id] = (0.0, False)
+        tracks, skipped = slice_tracks(summaries, states, faders, self.include_groups)
+        record = make_slice(index, start_beat, end_beat, seconds, tracks,
+                            self.meta.get("num", 4), self.meta.get("denom", 4))
+        with self._lock:
+            self.slices.append(record)
+            self.skipped.extend(n for n in skipped if n not in self.skipped)
+
+    def run(self) -> None:
+        """Worker body (also callable directly in tests). Always restores the transport."""
+        with self._lock:
+            self.state = "running"
+            self.started_at = self._clock()
+        outcome, reason = "done", ""
+        try:
+            if self.original.get("loop_enabled"):
+                self._send("set_arrangement_loop", {"enabled": False})
+                self._loop_changed = True
+            start_beat, end_beat = self.meta["start_beat"], self.meta["end_beat"]
+            self._send("set_song_time", {"time": start_beat})
+            self._send("start_playback")
+            pos, index, total_frames = start_beat, 0, 0
+            while True:
+                slice_start, frames, t0, stop = pos, [], self._clock(), None
+                while True:
+                    remaining = self.slice_seconds - (self._clock() - t0)
+                    if remaining <= 0.05:
+                        break
+                    heard = self._listen(min(self.chunk_seconds, remaining), stop_event=self._stop,
+                                         return_frames=True)
+                    if "error" in heard:
+                        raise RuntimeError(heard["error"])
+                    frames.extend(heard.get("frame_list", []))
+                    total_frames += len(heard.get("frame_list", []))
+                    if self._stop.is_set():
+                        stop = ("cancelled", "cancelled at bar %d" % self._bar(pos))
+                        break
+                    if total_frames == 0:
+                        raise RuntimeError("No analyzer data. Run analyzer_setup and make sure the MCP Mix "
+                                           "Analyzer devices are enabled.")
+                    transport = self._transport()
+                    new_pos = float(transport.get("current_time", pos) or 0.0)
+                    if not transport.get("is_playing"):
+                        stop = ("stopped_by_user", "you stopped playback at bar %d" % self._bar(new_pos))
+                        break
+                    if new_pos + 0.01 < pos:
+                        stop = ("stopped_by_user", "the playhead jumped from bar %d back to bar %d"
+                                % (self._bar(pos), self._bar(new_pos)))
+                        break
+                    pos = new_pos
+                    with self._lock:
+                        self.position_beat = pos
+                    if pos >= end_beat:
+                        stop = ("done", "")
+                        break
+                if frames:
+                    self._record_slice(index, slice_start, min(max(pos, slice_start), end_beat),
+                                       self._clock() - t0, frames)
+                    index += 1
+                if stop:
+                    outcome, reason = stop
+                    break
+        except Exception as exc:  # reported through status/report; restore still runs
+            outcome, reason = "error", "error: %s" % exc
+            self.error = str(exc)
+        finally:
+            restore_errors = self._restore()
+            with self._lock:
+                if restore_errors:
+                    self.notes.append("Could not fully restore Live: " + "; ".join(restore_errors))
+                self.state, self.reason = outcome, reason
+                self.finished_at = self._clock()
+
+    def _restore(self) -> List[str]:
+        errors: List[str] = []
+
+        def attempt(label: str, command: str, params: Optional[Dict[str, Any]] = None) -> None:
+            try:
+                self._send(command, params)
+            except Exception as exc:
+                errors.append("%s (%s)" % (label, exc))
+
+        if not self.original.get("is_playing"):
+            attempt("stop playback", "stop_playback")
+        attempt("return to the start position", "set_song_time", {"time": self.original.get("time", 0.0)})
+        if self._loop_changed:
+            params = {"enabled": True}
+            if self.original.get("loop_start") is not None:
+                params["start"] = self.original["loop_start"]
+            if self.original.get("loop_length"):
+                params["length"] = self.original["loop_length"]
+            attempt("turn the arrangement loop back on", "set_arrangement_loop", params)
+            if not any(e.startswith("turn the arrangement loop") for e in errors):
+                with self._lock:
+                    self.notes.append("The arrangement loop was on; it was turned off for the run and back on afterwards.")
+        return errors
+
+    # -- views for the tools --
+    def result(self) -> Dict[str, Any]:
+        with self._lock:
+            reason = self.reason
+            if self.is_running():
+                reason = "still running (at bar %d)" % self._bar(self.position_beat)
+            return {"slices": list(self.slices), "levels": self.levels, "state": self.state,
+                    "reason": reason, "partial": self.state != "done",
+                    "start_bar": self.meta.get("start_bar", 0), "end_bar": self.meta.get("end_bar", 0),
+                    "skipped": list(self.skipped), "soloed": list(self.meta.get("soloed", [])),
+                    "notes": list(self.notes)}
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            now = self._clock()
+            elapsed = (self.finished_at or now) - self.started_at if self.started_at is not None else 0.0
+            done = len(self.slices)
+            est = self.meta.get("estimated_slices", 0)
+            span = max(1e-9, self.meta.get("end_beat", 1.0) - self.meta.get("start_beat", 0.0))
+            progress = min(1.0, max(0.0, (self.position_beat - self.meta.get("start_beat", 0.0)) / span))
+            bar = min(self._bar(self.position_beat), self.meta.get("end_bar") or 10 ** 6)
+            return {"state": self.state, "reason": self.reason, "bar": bar,
+                    "start_bar": self.meta.get("start_bar"), "end_bar": self.meta.get("end_bar"),
+                    "slices_done": done, "slices_estimated": max(est, done), "elapsed": elapsed,
+                    "progress": progress,
+                    "eta": max(0.0, self.meta.get("estimated_seconds", 0.0) - elapsed) if self.is_running() else 0.0,
+                    "slices": list(self.slices), "roles_override": dict(self.roles_override)}
+
+
+def format_plan(meta: Dict[str, Any], slice_seconds: float, levels: str) -> str:
+    est = meta["estimated_seconds"]
+    lines = ["Song analysis started: bars %d-%d at %.0f BPM, about %dm %02ds of playback in ~%d slice(s) of %gs, "
+             "levels %s-fader." % (meta["start_bar"], meta["end_bar"], meta["tempo"], int(est) // 60, int(est) % 60,
+                                   meta["estimated_slices"], slice_seconds, levels),
+             "Poll analyze_song_status for progress; analyze_song_report for findings (partial while running); "
+             "analyze_song_cancel to stop. Playback, position and the loop are restored at the end."]
+    if meta.get("soloed"):
+        lines.append("Note: solo is on (%s), so other tracks will read as silent." % ", ".join(meta["soloed"]))
+    return "\n".join(lines)
+
+
+def format_status(status: Dict[str, Any]) -> str:
+    mc = _import_mixcheck()
+    state = status["state"]
+    head = {"running": "Running", "preparing": "Preparing", "done": "Finished",
+            "cancelled": "Cancelled", "stopped_by_user": "Stopped early", "error": "Failed"}.get(state, state)
+    line = "%s: bar %d of %s-%s, slice %d/%d, %dm %02ds elapsed" % (
+        head, status["bar"], status["start_bar"], status["end_bar"],
+        status["slices_done"] + (1 if state == "running" else 0), status["slices_estimated"],
+        int(status["elapsed"]) // 60, int(status["elapsed"]) % 60)
+    if state == "running":
+        line += ", about %dm %02ds left" % (int(status["eta"]) // 60, int(status["eta"]) % 60)
+    if status.get("reason"):
+        line += " (%s)" % status["reason"]
+    lines = [line]
+    slices = status["slices"]
+    if slices:
+        names = {n for s in slices for n in s["tracks"]}
+        roles = {n: mc.detect_role(n, status.get("roles_override")) for n in names}
+        rows = {r["index"]: r for r in balance_by_slice(slices, roles)["rows"]}
+        for s in slices:
+            r = rows.get(s["index"])
+            if r is None:
+                lines.append("  slice %d, bars %d-%d: all silent" % (s["index"] + 1, s["start_bar"], s["end_bar"]))
+                continue
+            dvr = "n/a" if r["drums_vs_rest_db"] is None else "%+.1f dB" % r["drums_vs_rest_db"]
+            lines.append("  slice %d, bars %d-%d: %d active, drums vs rest %s, loudest %s (%.1f rms)" % (
+                s["index"] + 1, s["start_bar"], s["end_bar"], len(r["active"]), dvr, r["loudest"], r["loudest_rms_db"]))
+    if state not in RUNNING_STATES:
+        lines.append("Run analyze_song_report for the full report.")
     return "\n".join(lines)
