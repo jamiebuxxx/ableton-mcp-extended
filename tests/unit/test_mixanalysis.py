@@ -154,3 +154,61 @@ if np is not None:
             assert "is not a folder" in analyze_stems(MagicMock(), "/definitely/not/here")
             with tempfile.TemporaryDirectory() as tmp:
                 assert "No .wav stems found" in analyze_stems(MagicMock(), tmp)
+
+        def _tool_setup(self, mock_conn, tmp):
+            set_path = str(Path(tmp) / "Song Project" / "song.als")
+            conn = MagicMock()
+            conn.send_command.return_value = {"file_path": set_path}
+            mock_conn.return_value = conn
+            from MCP_Server import mixcheck as _mc
+            scratch = _mc.scratch_stems_dir(set_path)
+            scratch.mkdir(parents=True)
+            return scratch
+
+        def _drop_stems(self, folder):
+            tone = 0.4 * np.sin(2 * np.pi * 200 * T)
+            write_pcm(folder / "Pad_Wet.wav", stereo(tone), 16)
+            write_pcm(folder / "Lead_Dry.wav", stereo(tone * 0.5), 16)
+
+        @patch('MCP_Server.server.get_ableton_connection')
+        def test_scratch_folder_is_cleaned_after_analysis(self, mock_conn):
+            with tempfile.TemporaryDirectory() as tmp:
+                scratch = self._tool_setup(mock_conn, tmp)
+                self._drop_stems(scratch)
+                (scratch / "broken.wav").write_bytes(b"not audio")
+                (scratch / "notes.txt").write_text("keep me")
+                report = analyze_stems(MagicMock())          # no folder -> scratch
+                assert "Pad_Wet [pad]" in report and "Cleaned up: deleted 2 analyzed stem(s)" in report
+                assert sorted(p.name for p in scratch.iterdir()) == ["broken.wav", "notes.txt"]
+
+        @patch('MCP_Server.server.get_ableton_connection')
+        def test_other_folders_are_left_alone_by_default(self, mock_conn):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._tool_setup(mock_conn, tmp)
+                final = Path(tmp) / "Mixbus_Handoff" / "stems"
+                final.mkdir(parents=True)
+                self._drop_stems(final)
+                report = analyze_stems(MagicMock(), str(final))
+                assert "no cleanup" in report
+                assert len(list(final.glob("*.wav"))) == 2
+
+        @patch('MCP_Server.server.get_ableton_connection')
+        def test_explicit_cleanup_true_and_false(self, mock_conn):
+            with tempfile.TemporaryDirectory() as tmp:
+                scratch = self._tool_setup(mock_conn, tmp)
+                self._drop_stems(scratch)
+                analyze_stems(MagicMock(), str(scratch), cleanup=False)
+                assert len(list(scratch.glob("*.wav"))) == 2          # scratch but cleanup=False
+                other = Path(tmp) / "x" / "y"
+                other.mkdir(parents=True)
+                self._drop_stems(other)
+                analyze_stems(MagicMock(), str(other), cleanup=True)
+                assert list(other.glob("*.wav")) == []                # explicit opt-in in another folder
+
+        @patch('MCP_Server.server.get_ableton_connection')
+        def test_empty_scratch_tells_where_to_export(self, mock_conn):
+            with tempfile.TemporaryDirectory() as tmp:
+                scratch = self._tool_setup(mock_conn, tmp)
+                msg = analyze_stems(MagicMock())
+                assert "No .wav stems found" in msg and "into this folder" in msg and str(scratch) in msg
+

@@ -54,6 +54,42 @@ def detect_role(name: str, overrides: Optional[Dict[str, str]] = None) -> str:
     return "other"
 
 
+# --- scratch folder for exported stems ----------------------------------------
+
+def scratch_stems_dir(set_path: Optional[str], fallback_root: Optional[Path] = None) -> Path:
+    """Folder where exported stems are put for analysis; emptied after each check."""
+    if set_path:
+        return Path(set_path).parent / "mixcheck" / "stems"
+    root = Path(fallback_root) if fallback_root else Path("~/Music/Ableton/mcp_snapshots").expanduser()
+    return root / "_unsaved_mixcheck" / "stems"
+
+
+def is_scratch_dir(folder: Path, set_path: Optional[str], fallback_root: Optional[Path] = None) -> bool:
+    try:
+        return Path(folder).expanduser().resolve() == scratch_stems_dir(set_path, fallback_root).resolve()
+    except OSError:
+        return False
+
+
+def is_safe_cleanup_folder(folder: Path) -> bool:
+    """Never clean a filesystem root, the home folder or a top-level folder."""
+    folder = Path(folder).expanduser().resolve()
+    return folder != Path.home().resolve() and len(folder.parts) >= 4
+
+
+def stems_to_cleanup(folder: Path, stems: Dict[str, Dict[str, Any]]) -> List[Path]:
+    """Top-level .wav files that were analyzed successfully (never symlinks, never failures)."""
+    folder = Path(folder)
+    out = []
+    for name, metrics in stems.items():
+        if "error" in metrics:
+            continue
+        f = folder / (name + ".wav")
+        if f.is_file() and not f.is_symlink():
+            out.append(f)
+    return out
+
+
 # --- intent (things the user has said are deliberate) -------------------------
 
 def intent_path_for(set_path: Optional[str], fallback_root: Optional[Path] = None) -> Path:

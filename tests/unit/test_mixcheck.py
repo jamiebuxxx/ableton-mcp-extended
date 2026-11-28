@@ -207,3 +207,40 @@ class TestAcceptTool:
             data = mc.load_intent(Path(tmp) / "p" / "mixcheck" / "intent.json")
             assert data["accepted"] == [{"track": "Kick_Dry", "flag": "not_mono"}]
             assert data["roles"] == {"OPXY_Aud": "bass"}
+
+
+class TestCleanupHelpers:
+    def test_scratch_folder_sits_next_to_the_set(self):
+        assert mc.scratch_stems_dir("/Users/j/Music/Ableton/Song Project/song.als") == \
+            Path("/Users/j/Music/Ableton/Song Project/mixcheck/stems")
+        assert mc.scratch_stems_dir("", fallback_root=Path("/tmp/c")) == Path("/tmp/c/_unsaved_mixcheck/stems")
+
+    def test_is_scratch_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = str(Path(tmp) / "p" / "s.als")
+            scratch = mc.scratch_stems_dir(sp)
+            scratch.mkdir(parents=True)
+            assert mc.is_scratch_dir(scratch, sp)
+            assert not mc.is_scratch_dir(Path(tmp), sp)
+
+    def test_safe_cleanup_folder_rules(self):
+        assert not mc.is_safe_cleanup_folder(Path("/"))
+        assert not mc.is_safe_cleanup_folder(Path.home())
+        assert not mc.is_safe_cleanup_folder(Path("/Users"))
+        with tempfile.TemporaryDirectory() as tmp:
+            deep = Path(tmp) / "a" / "b"
+            deep.mkdir(parents=True)
+            assert mc.is_safe_cleanup_folder(deep)
+
+    def test_only_successfully_analyzed_top_level_wavs_are_selected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for n in ("Good.wav", "Bad.wav", "notes.txt"):
+                (d / n).write_bytes(b"x")
+            (d / "sub").mkdir()
+            (d / "sub" / "Nested.wav").write_bytes(b"x")
+            (d / "Link.wav").symlink_to(d / "Good.wav")
+            stems = {"Good": {"peak_db": -3}, "Bad": {"error": "unreadable"}, "Link": {"peak_db": -3}}
+            picked = sorted(p.name for p in mc.stems_to_cleanup(d, stems))
+            assert picked == ["Good.wav"]
+
