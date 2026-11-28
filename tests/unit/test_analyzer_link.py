@@ -86,6 +86,25 @@ class TestListen:
         result = al.listen(1.0, port)
         thread.join()
         assert result["frames"] == 3 and 5 in result["tracks"]
+        assert "frame_list" not in result
+
+    def test_stop_event_ends_early_and_frames_returned(self):
+        port = 39878
+        stop = threading.Event()
+
+        def send():
+            time.sleep(0.2)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.sendto(al.build_osc("/mcp_mix", _frame_args(2)), ("127.0.0.1", port))
+            time.sleep(0.1)
+            stop.set()
+        thread = threading.Thread(target=send)
+        thread.start()
+        started = time.time()
+        result = al.listen(10.0, port, stop_event=stop, return_frames=True)
+        thread.join()
+        assert time.time() - started < 2.0
+        assert len(result["frame_list"]) == 1 and result["frame_list"][0]["track_id"] == 2
 
 
 class TestAmxd:

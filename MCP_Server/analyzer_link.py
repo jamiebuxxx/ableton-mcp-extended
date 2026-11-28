@@ -120,8 +120,13 @@ def summarize(frames: List[Dict[str, object]]) -> Dict[int, Dict[str, object]]:
     return result
 
 
-def listen(seconds: float = 2.0, port: int = DEFAULT_PORT, max_raw: int = 3) -> Dict[str, object]:
-    """Collect packets for `seconds` and return {frames, tracks, raw_samples, unparsed}."""
+def listen(seconds: float = 2.0, port: int = DEFAULT_PORT, max_raw: int = 3,
+           stop_event=None, return_frames: bool = False) -> Dict[str, object]:
+    """Collect packets for `seconds` and return {frames, tracks, raw_samples, unparsed}.
+
+    stop_event: optional threading.Event; listening ends early (within ~0.2 s) once it is set.
+    return_frames: also return the raw frames under "frame_list" so callers can merge chunks.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -135,6 +140,8 @@ def listen(seconds: float = 2.0, port: int = DEFAULT_PORT, max_raw: int = 3) -> 
     deadline = time.time() + max(0.2, seconds)
     try:
         while time.time() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                break
             try:
                 data, _ = sock.recvfrom(4096)
             except socket.timeout:
@@ -151,5 +158,8 @@ def listen(seconds: float = 2.0, port: int = DEFAULT_PORT, max_raw: int = 3) -> 
                     raw_samples.append(data[:120].hex())
     finally:
         sock.close()
-    return {"frames": len(frames), "unparsed": unparsed, "raw_samples": raw_samples,
-            "tracks": summarize(frames)}
+    result = {"frames": len(frames), "unparsed": unparsed, "raw_samples": raw_samples,
+              "tracks": summarize(frames)}
+    if return_frames:
+        result["frame_list"] = frames
+    return result
