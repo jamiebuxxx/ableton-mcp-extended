@@ -98,7 +98,9 @@ def summarize(frames: List[Dict[str, object]]) -> Dict[int, Dict[str, object]]:
         mid = mean_db([f["mid_db"] for f in group])
         side = mean_db([f["side_db"] for f in group])
         m2, s2 = 10 ** (mid / 10.0), 10 ** (side / 10.0)
-        correlation = (m2 - s2) / (m2 + s2) if (m2 + s2) > 1e-12 else 1.0
+        # At the floor (silence) correlation is undefined; report None instead of a misleading 0.
+        silent = mid <= FLOOR_DB + 1.0 and side <= FLOOR_DB + 1.0
+        correlation = None if silent else (m2 - s2) / (m2 + s2)
         result[track_id] = {
             "frames": len(group),
             "bands_db": bands,

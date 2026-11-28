@@ -1645,8 +1645,9 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
         lines = ["Analyzer: %d frames in %.1fs" % (result["frames"], seconds)]
         for track_id, t in sorted(result["tracks"].items()):
             bands = "  ".join("%g Hz: %.0f" % (c, v) for c, v in zip(link.BAND_CENTERS_HZ, t["bands_db"]))
-            lines.append("Track ID %d  mid %.1f dB  side-mid %.1f dB  corr %.2f  peak %.1f dB" % (
-                track_id, t["mid_db"], t["side_minus_mid_db"], t["correlation"], t["peak_db"]))
+            corr = "n/a (silent)" if t["correlation"] is None else "%.2f" % t["correlation"]
+            lines.append("Track ID %d  mid %.1f dB  side-mid %.1f dB  corr %s  peak %.1f dB" % (
+                track_id, t["mid_db"], t["side_minus_mid_db"], corr, t["peak_db"]))
             lines.append("  " + bands)
         return "\n".join(lines)
     except Exception as e:

@@ -53,6 +53,10 @@ class TestSummary:
         frame = al.packet_to_frame({"address": "/mcp_mix", "args": args})
         assert al.summarize([frame])[1]["correlation"] < -0.9
 
+    def test_silence_has_no_correlation(self):
+        frame = al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args(1, -120.0)[:11] + [-120.0, -120.0, -120.0, -120.0]})
+        assert al.summarize([frame])[1]["correlation"] is None
+
     def test_groups_by_track(self):
         frames = [al.packet_to_frame({"address": "/mcp_mix", "args": _frame_args(t)}) for t in (1, 2, 2)]
         out = al.summarize(frames)
