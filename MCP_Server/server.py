@@ -256,6 +256,15 @@ def _import_plugin_aliases():
     return plugin_aliases
 
 
+def _import_hygiene():
+    """Return the hygiene module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import hygiene
+    except ImportError:
+        from MCP_Server import hygiene
+    return hygiene
+
+
 def _import_snapshots():
     """Return the snapshots module under either launch style (see _import_plugin_aliases)."""
     try:
@@ -1434,6 +1443,71 @@ def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, ma
     except Exception as e:
         logger.error(f"Error restoring snapshot: {str(e)}")
         return f"Error restoring snapshot: {str(e)}"
+
+
+# --- Session hygiene ---
+
+
+@mcp.tool()
+def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "") -> str:
+    """Check the session against the studio naming rules and housekeeping basics.
+
+    Preview by default (changes nothing). With apply=True it first saves a
+    "pre_hygiene" snapshot, then renames tracks that break the naming rules.
+
+    Checks: names must be snake_case (letters, digits, underscores; spaces, hyphens
+    and special characters become underscores) with known hardware acronyms in caps
+    (OPXY, DFAM, P12, MPC, ZOIA, ...). Flags, without changing anything: Live default
+    names (e.g. 5-MIDI), names that would collide, solo/armed/muted tracks, and empty
+    tracks. Return tracks keep Live's A-/B- prefix.
+
+    Parameters:
+    - apply: If True, save a snapshot then apply the renames; otherwise preview only.
+    - extra_acronyms: Comma-separated extra acronyms to keep uppercase (e.g. "OB6,TB303").
+    """
+    try:
+        hyg = _import_hygiene()
+        ableton = get_ableton_connection()
+        session = ableton.send_command("get_session_info")
+        total = int(session.get("track_count", 0)) + int(session.get("return_track_count", 0))
+        tracks = [ableton.send_command("get_track_info", {"track_index": i}) for i in range(total)]
+        acronyms = hyg.acronym_set(hyg.parse_acronyms(extra_acronyms))
+        result = hyg.analyze_session(tracks, acronyms)
+        if not apply:
+            return hyg.format_report(result)
+
+        snapshot_note = ""
+        if result["renames"]:
+            snaps = _import_snapshots()
+            state = _capture_session_state(ableton)
+            data = snaps.build_snapshot("pre_hygiene", "Saved automatically before session_hygiene",
+                                        state["session"], state["tracks"], state["cue_points"])
+            directory = snaps.snapshot_dir_for(state["session"].get("file_path"))
+            path = snaps.write_snapshot(directory, data, "pre_hygiene")
+            snapshot_note = "Saved snapshot {0} first.\n".format(path.name)
+
+        done = []
+        failures = []
+        for r in result["renames"]:
+            try:
+                ableton.send_command("set_track_name", {"track_index": r["track_number"] - 1, "name": r["new"]})
+                done.append(r)
+            except Exception as e:
+                failures.append("Track {0}: {1}".format(r["track_number"], e))
+        applied_result = dict(result)
+        applied_result["renames"] = done
+        # Show flags under the names the tracks now have
+        new_names = {r["track_number"]: r["display"] for r in done}
+        applied_result["flags"] = [
+            dict(f, name=new_names.get(f["track_number"], f["name"])) for f in result["flags"]
+        ]
+        report = hyg.format_report(applied_result, applied={"count": len(done)})
+        if failures:
+            report += "\nFAILED:\n  " + "\n  ".join(failures)
+        return snapshot_note + report
+    except Exception as e:
+        logger.error(f"Error running session hygiene: {str(e)}")
+        return f"Error running session hygiene: {str(e)}"
 
 
 @mcp.tool()
