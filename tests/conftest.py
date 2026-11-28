@@ -1,6 +1,27 @@
 """Shared test fixtures for Ableton MCP Extended tests."""
 
+import sys
+
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_song_job():
+    """analyze_song keeps its job in module-level state (server._song_job). Cancel and clear it
+    around every test so no worker thread or finished job leaks into the next test."""
+    def reset():
+        for name in ("MCP_Server.server", "server"):
+            mod = sys.modules.get(name)
+            store = getattr(mod, "_song_job", None) if mod else None
+            if isinstance(store, dict):
+                job = store.get("job")
+                if job is not None and hasattr(job, "cancel") and getattr(job, "is_running", lambda: False)():
+                    job.cancel()
+                    job.join(5.0)
+                store["job"] = None
+    reset()
+    yield
+    reset()
 
 
 @pytest.fixture

@@ -366,6 +366,9 @@ class TestServerTools:
         assert "must be" in server.analyze_song_start(None, levels="loud")
 
     def test_range_error_is_returned(self):
+        previous = MagicMock()
+        previous.is_running.return_value = False
+        server._song_job["job"] = previous  # a finished earlier run
         live = FakeLive()
         live.send = lambda cmd, params=None: (
             {"track_count": 0} if cmd == "get_session_info" else {"transport": {}, "tracks": []})
@@ -373,4 +376,4 @@ class TestServerTools:
             p1, p2 = self._patches(live, tmp)
             with p1, p2:
                 assert server.analyze_song_start(None).startswith("Cannot analyze the song: No arrangement clips")
-        assert server._song_job["job"] is None
+        assert server._song_job["job"] is previous  # a failed start never replaces the last run
