@@ -404,5 +404,6 @@ def format_live_report(stems: Dict[str, Dict[str, Any]], findings: List[Dict[str
                         "Live mix check: {0} track(s), {1:g}s of playback".format(len(stems), seconds), 1)
     text += ("\n\nLive mode does not measure: narrow resonances, DC offset, or stereo content under 120 Hz "
              "(bass_wide_low / wide_lows). Use analyze_stems on exported stems for those. Levels are "
-             "post-fader on a short window, so check a representative loud section.")
+             "read after each track's devices but BEFORE its fader, so fader moves are not reflected "
+             "(exported stems are post-fader). Check a representative loud section.")
     return text
