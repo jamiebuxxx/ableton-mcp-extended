@@ -284,6 +284,15 @@ def _import_mixanalysis():
     return mixanalysis
 
 
+def _import_analyzer_link():
+    """Return the analyzer_link module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import analyzer_link
+    except ImportError:
+        from MCP_Server import analyzer_link
+    return analyzer_link
+
+
 def _import_snapshots():
     """Return the snapshots module under either launch style (see _import_plugin_aliases)."""
     try:
@@ -1611,6 +1620,43 @@ def analyze_stems(
     except Exception as e:
         logger.error(f"Error analyzing stems: {str(e)}")
         return f"Error analyzing stems: {str(e)}"
+
+
+@mcp.tool()
+def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
+    """Listen for live analysis from "MCP Mix Analyzer" Max for Live devices and summarize it.
+
+    Play the section you want to check first, then call this. Each device reports octave-band
+    levels, mid/side level and peak, tagged with its "Track ID" parameter. Returns one summary
+    per Track ID (mean levels, side-minus-mid, correlation, peak). `port` 0 = default (9879).
+    """
+    try:
+        link = _import_analyzer_link()
+        result = link.listen(max(0.5, min(float(seconds), 30.0)), port or link.DEFAULT_PORT)
+        if "error" in result:
+            return result["error"]
+        if not result["frames"]:
+            hint = ""
+            if result["unparsed"]:
+                hint = " %d packet(s) arrived but were not understood; first bytes (hex): %s" % (
+                    result["unparsed"], ", ".join(result["raw_samples"]))
+            return ("No analyzer packets received. Is the MCP Mix Analyzer device on a track, "
+                    "enabled, and is audio playing?" + hint)
+        lines = ["Analyzer: %d frames in %.1fs" % (result["frames"], seconds)]
+        for track_id, t in sorted(result["tracks"].items()):
+            bands = "  ".join("%g Hz: %.0f" % (c, v) for c, v in zip(link.BAND_CENTERS_HZ, t["bands_db"]))
+            corr = "n/a (silent)" if t["correlation"] is None else "%.2f" % t["correlation"]
+            lines.append("Track ID %d  mid %.1f dB  side-mid %.1f dB  corr %s  peak %.1f dB" % (
+                track_id, t["mid_db"], t["side_minus_mid_db"], corr, t["peak_db"]))
+            lines.append("  " + bands)
+            if t.get("rate_mismatch"):
+                lines.append("  WARNING: this device was built for %d Hz but Live runs at %d Hz - band centers are off. "
+                             "Load the matching 'MCP Mix Analyzer%s' build." % (
+                                 t["built_for_hz"], t["live_hz"], "" if t["live_hz"] == 48000 else " 44k"))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error("analyzer_listen failed: %s", e)
+        return "Error listening for analyzer data: %s" % e
 
 
 @mcp.tool()

@@ -1212,6 +1212,11 @@ class AbletonMCP(ControlSurface):
                     browser_or_item.midi_effects,
                     browser_or_item.plugins,
                 ]
+                # User Library and Max for Live hold user-saved devices (e.g. the MCP Mix Analyzer)
+                for extra in ("user_library", "max_for_live"):
+                    category = getattr(browser_or_item, extra, None)
+                    if category is not None:
+                        categories.append(category)
                 
                 for category in categories:
                     item = self._find_browser_item_by_uri(category, uri, max_depth, current_depth + 1)
