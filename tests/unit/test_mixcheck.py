@@ -293,3 +293,80 @@ class TestLiveMetrics:
         assert text.startswith("Live mix check: 2 track(s), 8s of playback")
         assert "analyze_stems" in text
         assert any(f["flag"] == "drums_back" for f in findings)
+
+    def test_pre_mode_skips_balance_rules(self):
+        stems = {"kick": mc.live_metrics(self._summary([-30.0] * 10, mid=-25.0)),
+                 "pad": mc.live_metrics(self._summary([-30.0] * 10, mid=-10.0))}
+        findings, _, _ = mc.build_report(stems, None, {}, levels="pre")
+        assert not any(f["track"] == "MIX" for f in findings)
+        text = mc.format_live_report(stems, findings, 0, {"kick": "kick", "pad": "pad"}, 8.0, "pre")
+        assert "PRE-fader" in text
+
+
+class TestFader:
+    def test_display_text_is_exact(self):
+        assert mc.fader_db(0.7, "-3.2 dB") == (-3.2, True)
+        assert mc.fader_db(0.85, "0.0 dB") == (0.0, True)
+        assert mc.fader_db(1.0, "6.0 dB") == (6.0, True)
+        db, exact = mc.fader_db(0.0, "-inf dB")
+        assert db == float("-inf") and exact
+
+    def test_fallback_approximation(self):
+        assert mc.fader_db(0.85) == (0.0, False)
+        assert mc.fader_db(1.0)[0] == 6.0
+        assert mc.fader_db(0.0)[0] == float("-inf")
+        assert mc.fader_db(0.2)[0] < mc.fader_db(0.4)[0] < mc.fader_db(0.6)[0] < 0
+
+    def test_apply_fader_shifts_levels_only(self):
+        m = metrics(peak=-8.0, rms=-20.0, crest=12.0)
+        m["live"] = True
+        post = mc.apply_fader(m, -10.0)
+        assert post["peak_db"] == -18.0 and post["rms_db"] == -30.0
+        assert post["bands_db"]["1000"] == -40.0
+        assert post["crest_db"] == 12.0 and post["stereo"] == m["stereo"]
+        assert post["pre_fader_peak_db"] == -8.0 and post["fader_db"] == -10.0
+        assert m["peak_db"] == -8.0  # input untouched
+
+    def test_hot_chain_pulled_down_by_fader_is_not_clipping(self):
+        m = metrics(peak=2.0, rms=-10.0, crest=12.0, clipped=1)
+        m["live"] = True
+        post = mc.apply_fader(m, -8.0)
+        assert post["clipped_samples"] == 0
+        assert not {"clipping", "peak_hot"} & {f["flag"] for f in mc.stem_findings("synth", post, "synth")}
+
+    def test_fader_at_inf_is_silent(self):
+        assert mc.apply_fader(metrics(), float("-inf"))["silent"] is True
+
+
+class TestQuietAndHierarchy:
+    def test_very_quiet_targets_minus_12(self):
+        f = [x for x in mc.stem_findings("OP-XY_aud", metrics(peak=-36.0, rms=-48.0), "other")
+             if x["flag"] == "very_quiet"][0]
+        assert "-12 dBFS" in f["text"] and "+24 dB" in f["text"] and "hardware" not in f["text"]
+        f = [x for x in mc.stem_findings("OP-XY_aud", metrics(peak=-50.0, rms=-62.0), "other")
+             if x["flag"] == "very_quiet"][0]
+        assert "+38 dB" in f["text"] and "hardware captures" in f["text"]
+
+    def test_lead_far_under_bass(self):
+        stems = {"bass": metrics(rms=-14.0), "lead": metrics(rms=-30.0), "kick": metrics(rms=-16.0)}
+        f, _, _ = run(stems)
+        hits = [x for x in f if x["flag"] == "level_hierarchy"]
+        assert [(x["track"], x["severity"]) for x in hits] == [("lead", "warn")]
+        assert "16.0 dB" in hits[0]["text"] and "bass" in hits[0]["text"]
+
+    def test_lead_close_to_bass_is_fine(self):
+        f, _, _ = run({"bass": metrics(rms=-14.0), "lead": metrics(rms=-20.0)})
+        assert not any(x["flag"] == "level_hierarchy" for x in f)
+
+    def test_generic_name_far_below_the_rest(self):
+        stems = {"OPXY_a": metrics(rms=-15.0), "OPXY_b": metrics(rms=-17.0),
+                 "OPXY_c": metrics(rms=-16.0), "OPXY_d": metrics(rms=-38.0)}
+        f, _, _ = run(stems)
+        hits = [(x["track"], x["severity"]) for x in f if x["flag"] == "level_hierarchy"]
+        assert hits == [("OPXY_d", "info")]
+
+    def test_hats_may_sit_low(self):
+        stems = {"bass": metrics(rms=-15.0), "pad": metrics(rms=-17.0),
+                 "kick": metrics(rms=-16.0), "hats": metrics(rms=-38.0)}
+        f, _, _ = run(stems)
+        assert not any(x["flag"] == "level_hierarchy" for x in f)
