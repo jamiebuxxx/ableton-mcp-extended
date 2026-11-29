@@ -43,6 +43,16 @@ class TestNormalize:
     def test_already_compliant_name_is_unchanged(self):
         assert hyg.normalize_track_name("DFAM_Kick_Dry", ACR) == "DFAM_Kick_Dry"
 
+    def test_hyphenated_hardware_name_is_kept_whole(self):
+        assert hyg.normalize_track_name("OP-XY_MT1", ACR) == "OP-XY_MT1"
+        assert hyg.normalize_track_name("op-xy audio", ACR) == "OP-XY_audio"
+        assert hyg.normalize_track_name("My OP-XY Kick", ACR) == "My_OP-XY_Kick"
+        assert hyg.normalize_track_name("OP-XY_AT1", ACR) == "OP-XY_AT1"  # idempotent
+
+    def test_hyphen_inside_other_words_still_splits(self):
+        assert hyg.normalize_track_name("JaM-Verb", ACR) == "JaM_Verb"
+        assert hyg.normalize_track_name("TOP-XYZ", ACR) == "TOP_XYZ"
+
     def test_nothing_usable_returns_empty(self):
         assert hyg.normalize_track_name("---", ACR) == ""
 

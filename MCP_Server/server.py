@@ -1659,6 +1659,116 @@ def analyzer_listen(ctx: Context, seconds: float = 2.0, port: int = 0) -> str:
         return "Error listening for analyzer data: %s" % e
 
 
+_ANALYZER_URI = "query:UserLibrary#Presets:Audio%20Effects:Max%20Audio%20Effect:MCP%20Mix%20Analyzer{suffix}.amxd"
+
+
+@mcp.tool()
+def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, replace: bool = False) -> str:
+    """Put an "MCP Mix Analyzer" on tracks and give each a Track ID equal to its track number.
+
+    Run this once per session, then play the section and call live_mixcheck. The device is
+    added at the end of each track's chain (so it hears the track after its instrument and
+    effects) and passes audio through untouched.
+
+    Parameters:
+    - tracks: "all" (every session track) or a list of 1-based track numbers like "1,3,4".
+    - sample_rate: 48000 or 44100; picks the matching build. Use the session's rate.
+    - replace: If True, remove any analyzer already on a track and load a fresh one (use this
+      to switch builds); otherwise tracks that already have one are only re-numbered.
+    """
+    try:
+        ableton = get_ableton_connection()
+        count = ableton.send_command("get_session_info").get("track_count", 0)
+        if str(tracks).strip().lower() == "all":
+            wanted = list(range(1, count + 1))
+        else:
+            wanted = [int(t) for t in str(tracks).replace(" ", "").split(",") if t]
+        bad = [t for t in wanted if t < 1 or t > count]
+        if bad:
+            return "Track number(s) out of range (1-{0}): {1}".format(count, bad)
+        suffix = {48000: "", 44100: "%2044k"}.get(int(sample_rate))
+        if suffix is None:
+            return "No analyzer build for {0} Hz (available: 48000, 44100).".format(sample_rate)
+        uri = _ANALYZER_URI.format(suffix=suffix)
+        lines = []
+        for t in wanted:
+            ti = t - 1
+            info = ableton.send_command("get_track_info", {"track_index": ti})
+            name = info.get("name", "track %d" % t)
+            devices = info.get("devices", [])
+            existing = [i for i, d in enumerate(devices) if str(d.get("name", "")).startswith("MCP Mix Analyzer")]
+            if existing and replace:
+                for i in reversed(existing):
+                    ableton.send_command("delete_device", {"track_index": ti, "device_index": i})
+                existing = []
+            if not existing:
+                if not info.get("is_audio_track", True) and not devices:
+                    lines.append("  {0} ({1}): skipped, MIDI track with no instrument yet".format(t, name))
+                    continue
+                ableton.send_command("load_browser_item", {"track_index": ti, "item_uri": uri})
+                info = ableton.send_command("get_track_info", {"track_index": ti})
+                existing = [i for i, d in enumerate(info.get("devices", []))
+                            if str(d.get("name", "")).startswith("MCP Mix Analyzer")]
+                if not existing:
+                    lines.append("  {0} ({1}): could not load the analyzer".format(t, name))
+                    continue
+            ableton.send_command("set_device_parameter", {
+                "track_index": ti, "device_index": existing[-1], "chain_index": None,
+                "parameter_name": "Track ID", "parameter_index": None, "value": t / 127.0})
+            lines.append("  {0} ({1}): analyzer ready, Track ID {0}".format(t, name))
+        return "Analyzer setup ({0} Hz build):\n".format(sample_rate) + "\n".join(lines)
+    except Exception as e:
+        logger.error("analyzer_setup failed: %s", e)
+        return "Error setting up analyzers: %s" % e
+
+
+@mcp.tool()
+def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = False) -> str:
+    """Mix check from live playback: no stem export needed.
+
+    Start playback of a representative, loud section first, then call this. It listens to every
+    "MCP Mix Analyzer" (see analyzer_setup), then runs the same rules as analyze_stems: gain
+    staging, EQ and balance, dynamics, stereo, drums-forward and kick/bass clashes. Anything you
+    marked intentional with mixcheck_accept is left out. Does not measure narrow resonances, DC
+    offset or stereo under 120 Hz; use analyze_stems for those.
+
+    Parameters:
+    - seconds: How long to listen (0.5-30). Longer smooths out one-off hits.
+    - show_accepted: If True, also show the flags you marked as intentional.
+    """
+    try:
+        mc = _import_mixcheck()
+        link = _import_analyzer_link()
+        ableton = get_ableton_connection()
+        seconds = max(0.5, min(float(seconds), 30.0))
+        heard = link.listen(seconds)
+        if "error" in heard:
+            return heard["error"]
+        if not heard["frames"]:
+            return ("No analyzer data. Run analyzer_setup, make sure Live is playing, and that the "
+                    "analyzer devices are enabled.")
+        set_path = ableton.send_command("get_session_info").get("file_path")
+        stems, notes = {}, []
+        for track_id, summary in sorted(heard["tracks"].items()):
+            try:
+                name = ableton.send_command("get_track_info", {"track_index": track_id - 1}).get("name") or "track_%d" % track_id
+            except Exception:
+                name = "track_%d" % track_id
+            stems[name] = mc.live_metrics(summary)
+            if summary.get("rate_mismatch"):
+                notes.append("%s: analyzer built for %d Hz but Live runs at %d Hz; reload with analyzer_setup(sample_rate=%d, replace=True)." % (
+                    name, summary["built_for_hz"], summary["live_hz"], summary["live_hz"]))
+        intent = mc.load_intent(mc.intent_path_for(set_path))
+        findings, hidden, roles = mc.build_report(stems, intent.get("roles"), intent, show_accepted)
+        report = mc.format_live_report(stems, findings, hidden, roles, seconds)
+        if notes:
+            report += "\n\nWARNING: " + " ".join(notes)
+        return report
+    except Exception as e:
+        logger.error("live_mixcheck failed: %s", e)
+        return "Error running live mix check: %s" % e
+
+
 @mcp.tool()
 def mixcheck_accept(ctx: Context, track: str, flag: str = "*", role: str = "") -> str:
     """Record that something in the mix is intentional so mix checks stop flagging it,
