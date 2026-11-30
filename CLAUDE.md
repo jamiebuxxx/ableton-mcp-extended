@@ -55,6 +55,9 @@ Fork: jamiebuxxx/ableton-mcp-extended. `MCP_Server/server.py` is the MCP server 
   Live: mock `get_ableton_connection` and `analyzer_link.listen`. Patch modules through
   `server._import_*()` because tests can load both `songcheck` and `MCP_Server.songcheck`.
 - `tests/integration` needs a running Live and is deselected by default (`-m integration`).
+- Standard run: `scripts/run_tests.sh` (unit; `--integration` needs Live; extra args go to pytest).
+  Reports go to `test_reports/<timestamp>/` (summary.txt, pytest.log, junit.xml), newest at
+  `test_reports/latest`; the folder is gitignored.
 
 ## Git
 - Feature branch + PR per topic; small commits, one topic each. The user pushes/merges unless asked.
