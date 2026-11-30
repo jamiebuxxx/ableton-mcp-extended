@@ -365,17 +365,22 @@ class AbletonMCP(ControlSurface):
                             pn = params.get("parameter_name", None)
                             pi = params.get("parameter_index", None)
                             val = params.get("value", 0.0)
-                            result = self._set_device_parameter(ti, di, ci, pn, pi, val)
+                            dp = params.get("device_path", None)
+                            result = self._set_device_parameter(ti, di, ci, pn, pi, val,
+                                                                device_path=dp)
                         elif command_type == "set_device_enabled":
                             ti = params.get("track_index", 0)
                             di = params.get("device_index", 0)
                             ci = params.get("chain_index", None)
                             enabled = params.get("enabled", True)
-                            result = self._set_device_enabled(ti, di, ci, enabled)
+                            dp = params.get("device_path", None)
+                            result = self._set_device_enabled(ti, di, ci, enabled,
+                                                              device_path=dp)
                         elif command_type == "delete_device":
                             ti = params.get("track_index", 0)
                             di = params.get("device_index", 0)
-                            result = self._delete_device(ti, di)
+                            dp = params.get("device_path", None)
+                            result = self._delete_device(ti, di, device_path=dp)
                         elif command_type == "delete_track":
                             ti = params.get("track_index", 0)
                             result = self._delete_track(ti)
@@ -392,7 +397,9 @@ class AbletonMCP(ControlSurface):
                             di = params.get("device_index", 0)
                             ci = params.get("chain_index", None)
                             direction = params.get("direction", "current")
-                            result = self._navigate_preset(ti, di, ci, direction)
+                            dp = params.get("device_path", None)
+                            result = self._navigate_preset(ti, di, ci, direction,
+                                                           device_path=dp)
 
                         # Put the result in the queue
                         response_queue.put({"status": "success", "result": result})
@@ -451,19 +458,24 @@ class AbletonMCP(ControlSurface):
                 di = params.get("device_index", 0)
                 ci = params.get("chain_index", None)
                 show_all = params.get("show_all", False)
-                response["result"] = self._get_device_parameters(ti, di, ci, show_all)
+                dp = params.get("device_path", None)
+                response["result"] = self._get_device_parameters(ti, di, ci, show_all,
+                                                                 device_path=dp)
             elif command_type == "get_device_parameter_display":
                 ti = params.get("track_index", 0)
                 di = params.get("device_index", 0)
                 ci = params.get("chain_index", None)
                 pn = params.get("parameter_name", None)
                 pi = params.get("parameter_index", None)
-                response["result"] = self._get_device_parameter_display(ti, di, ci, pn, pi)
+                dp = params.get("device_path", None)
+                response["result"] = self._get_device_parameter_display(ti, di, ci, pn, pi,
+                                                                        device_path=dp)
             elif command_type == "get_chain_info":
                 ti = params.get("track_index", 0)
                 di = params.get("device_index", 0)
                 ci = params.get("chain_index", None)
-                response["result"] = self._get_chain_info(ti, di, ci)
+                dp = params.get("device_path", None)
+                response["result"] = self._get_chain_info(ti, di, ci, device_path=dp)
             elif command_type == "get_drum_pad_info":
                 ti = params.get("track_index", 0)
                 di = params.get("device_index", 0)
@@ -1582,14 +1594,18 @@ class AbletonMCP(ControlSurface):
 
     # ── Device command handlers ──────────────────────────────────────
 
-    def _get_device_parameters(self, track_index, device_index, chain_index=None, show_all=False):
+    def _get_device_parameters(self, track_index, device_index, chain_index=None, show_all=False,
+                               device_path=None):
         """Return parameter list for a device."""
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, target_device = self._resolve_device_path(track_index, device_path)[:2]
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                target_device = device
 
-            # If chain_index, navigate into chain
-            target_device = device
-            if chain_index is not None:
+            # If chain_index, navigate into chain (legacy: first device of the chain)
+            if not device_path and chain_index is not None:
                 if not device.can_have_chains:
                     raise ValueError("Device '{0}' is not a rack".format(device.name))
                 chains = device.chains
@@ -1632,13 +1648,17 @@ class AbletonMCP(ControlSurface):
             raise
 
     def _set_device_parameter(self, track_index, device_index, chain_index=None,
-                              parameter_name=None, parameter_index=None, value=0.0):
+                              parameter_name=None, parameter_index=None, value=0.0,
+                              device_path=None):
         """Set a device parameter by name or index. Value is normalized 0.0-1.0."""
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, target_device = self._resolve_device_path(track_index, device_path)[:2]
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                target_device = device
 
-            target_device = device
-            if chain_index is not None:
+            if not device_path and chain_index is not None:
                 if not device.can_have_chains:
                     raise ValueError("Device '{0}' is not a rack".format(device.name))
                 chain = device.chains[chain_index]
@@ -1676,7 +1696,8 @@ class AbletonMCP(ControlSurface):
             raise
 
     def _get_device_parameter_display(self, track_index, device_index, chain_index=None,
-                                      parameter_name=None, parameter_index=None):
+                                      parameter_name=None, parameter_index=None,
+                                      device_path=None):
         """Read one parameter's current display string (read-only).
 
         Some plugins only refresh a parameter's display text after the write
@@ -1684,10 +1705,13 @@ class AbletonMCP(ControlSurface):
         lag one write behind. The server calls this after the write instead.
         """
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, target_device = self._resolve_device_path(track_index, device_path)[:2]
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                target_device = device
 
-            target_device = device
-            if chain_index is not None:
+            if not device_path and chain_index is not None:
                 if not device.can_have_chains:
                     raise ValueError("Device '{0}' is not a rack".format(device.name))
                 chain = device.chains[chain_index]
@@ -1705,13 +1729,17 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error reading device parameter display: " + str(e))
             raise
 
-    def _set_device_enabled(self, track_index, device_index, chain_index=None, enabled=True):
+    def _set_device_enabled(self, track_index, device_index, chain_index=None, enabled=True,
+                            device_path=None):
         """Enable or disable a device via its 'Device On' parameter."""
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, target_device = self._resolve_device_path(track_index, device_path)[:2]
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                target_device = device
 
-            target_device = device
-            if chain_index is not None:
+            if not device_path and chain_index is not None:
                 if not device.can_have_chains:
                     raise ValueError("Device '{0}' is not a rack".format(device.name))
                 chain = device.chains[chain_index]
@@ -1735,58 +1763,43 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error setting device enabled: " + str(e))
             raise
 
-    def _get_chain_info(self, track_index, device_index, chain_index=None):
-        """Get chain information for a rack device."""
+    def _get_chain_info(self, track_index, device_index, chain_index=None, device_path=None):
+        """Get chain information for a rack device.
+
+        Every listed device carries its 1-based "path" (usable as device_path),
+        and nested racks list their own "chains" recursively.
+        """
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, device = self._resolve_device_path(track_index, device_path)[:2]
+                rack_path = device_path.strip()
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                rack_path = str(device_index + 1)
 
             if not device.can_have_chains:
                 raise ValueError("Device '{0}' is not a rack and has no chains".format(device.name))
 
+            chain_list = self._chain_tree(device, rack_path)
+
             if chain_index is not None:
                 # Detail for a specific chain
-                chains = device.chains
-                if chain_index < 0 or chain_index >= len(chains):
+                if chain_index < 0 or chain_index >= len(chain_list):
                     raise IndexError("Chain index {0} out of range".format(chain_index))
-                chain = chains[chain_index]
-                devices = []
-                for di, d in enumerate(chain.devices):
-                    devices.append({
-                        "index": di,
-                        "name": d.name,
-                        "class_name": d.class_name,
-                        "type": self._get_device_type(d),
-                        "is_active": d.is_active,
-                        "parameter_count": len(d.parameters),
-                    })
-                return {
-                    "chain_name": chain.name,
-                    "devices": devices,
-                }
-            else:
-                # List all chains
-                chain_list = []
-                for ci, chain in enumerate(device.chains):
-                    chain_devices = []
-                    for di, d in enumerate(chain.devices):
-                        chain_devices.append({
-                            "index": di,
-                            "name": d.name,
-                            "type": self._get_device_type(d),
-                        })
-                    chain_list.append({
-                        "index": ci,
-                        "name": chain.name,
-                        "mute": chain.mute,
-                        "solo": chain.solo,
-                        "device_count": len(chain.devices),
-                        "devices": chain_devices,
-                    })
+                chain = chain_list[chain_index]
                 return {
                     "device_name": device.name,
-                    "chain_count": len(device.chains),
-                    "chains": chain_list,
+                    "path": rack_path,
+                    "chain_index": chain_index,
+                    "chain_name": chain["name"],
+                    "devices": chain["devices"],
                 }
+            return {
+                "device_name": device.name,
+                "path": rack_path,
+                "chain_count": len(chain_list),
+                "chains": chain_list,
+            }
         except Exception as e:
             self.log_message("Error getting chain info: " + str(e))
             raise
@@ -1830,9 +1843,22 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error getting drum pad info: " + str(e))
             raise
 
-    def _delete_device(self, track_index, device_index):
-        """Delete a device from a track."""
+    def _delete_device(self, track_index, device_index, device_path=None):
+        """Delete a device from a track, or from a rack chain via device_path."""
         try:
+            if device_path:
+                track, device, container, index = self._resolve_device_path(
+                    track_index, device_path)
+                if not hasattr(container, "delete_device"):
+                    raise ValueError(
+                        "device_path '{0}': this Live version cannot delete devices "
+                        "inside a rack chain".format(device_path.strip()))
+                device_name = device.name
+                container.delete_device(index)
+                return {
+                    "deleted_device": device_name,
+                    "remaining_devices": len(container.devices),
+                }
             track, device = self._resolve_device(track_index, device_index)
             device_name = device.name
             track.delete_device(device_index)
@@ -1865,13 +1891,17 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error deleting track: " + str(e))
             raise
 
-    def _navigate_preset(self, track_index, device_index, chain_index=None, direction="current"):
+    def _navigate_preset(self, track_index, device_index, chain_index=None, direction="current",
+                         device_path=None):
         """Navigate device presets."""
         try:
-            track, device = self._resolve_device(track_index, device_index)
+            if device_path:
+                track, target_device = self._resolve_device_path(track_index, device_path)[:2]
+            else:
+                track, device = self._resolve_device(track_index, device_index)
+                target_device = device
 
-            target_device = device
-            if chain_index is not None:
+            if not device_path and chain_index is not None:
                 if not device.can_have_chains:
                     raise ValueError("Device '{0}' is not a rack".format(device.name))
                 chain = device.chains[chain_index]
@@ -1947,6 +1977,120 @@ class AbletonMCP(ControlSurface):
             return track, device
 
         return track, device
+
+    def _parse_device_path(self, device_path):
+        """Parse a device_path string into a list of 1-based ints.
+
+        Format: dot-separated 1-based numbers alternating device and chain,
+        ending on a device: "<device>[.<chain>.<device>...]".
+        """
+        if not isinstance(device_path, str):
+            raise ValueError("device_path must be a string like '1.1.5', got {0!r}".format(
+                device_path))
+        text = device_path.strip()
+        if not text:
+            raise ValueError("device_path is empty; use a path like '1' or '1.1.5'")
+        parts = text.split(".")
+        numbers = []
+        for pos, part in enumerate(parts):
+            if not part or any(c not in "0123456789" for c in part):
+                raise ValueError(
+                    "device_path '{0}': part {1} ('{2}') is not a whole number; "
+                    "use dot-separated 1-based numbers like '1.1.5'".format(text, pos + 1, part))
+            n = int(part)
+            if n < 1:
+                raise ValueError(
+                    "device_path '{0}': part {1} is {2}; numbers start at 1".format(
+                        text, pos + 1, n))
+            numbers.append(n)
+        if len(numbers) % 2 == 0:
+            raise ValueError(
+                "device_path '{0}' ends on a chain; it must end on a device "
+                "(device.chain.device, e.g. '{0}.1')".format(text))
+        return numbers
+
+    @staticmethod
+    def _count(n, word):
+        return "{0} {1}{2}".format(n, word, "" if n == 1 else "s")
+
+    def _resolve_device_path(self, track_index, device_path):
+        """Resolve a 1-based device_path on a track.
+
+        Returns (track, device, container, index) where container is the track
+        or rack chain holding the device and index is its 0-based position there.
+        Errors name the failing segment of the path.
+        """
+        numbers = self._parse_device_path(device_path)
+        text = device_path.strip()
+        track = self._resolve_track(track_index)
+
+        first = numbers[0]
+        devices = list(track.devices)
+        if first > len(devices):
+            raise IndexError("device_path '{0}': track '{1}' has {2}, no device {3}".format(
+                text, track.name, self._count(len(devices), "device"), first))
+        device = devices[first - 1]
+        container = track
+        index = first - 1
+        prefix = str(first)
+
+        i = 1
+        while i < len(numbers):
+            chain_no, dev_no = numbers[i], numbers[i + 1]
+            if not getattr(device, "can_have_chains", False):
+                raise ValueError(
+                    "device_path '{0}': device {1} '{2}' is not a rack, so it has no chain {3}".format(
+                        text, prefix, device.name, chain_no))
+            chains = list(device.chains)
+            if chain_no > len(chains):
+                raise IndexError("device_path '{0}': '{1}' has {2}, no chain {3}".format(
+                    text, device.name, self._count(len(chains), "chain"), chain_no))
+            chain = chains[chain_no - 1]
+            chain_devices = list(chain.devices)
+            if dev_no > len(chain_devices):
+                raise IndexError(
+                    "device_path '{0}': chain {1} of '{2}' has {3}, no device {4}".format(
+                        text, chain_no, device.name,
+                        self._count(len(chain_devices), "device"), dev_no))
+            device = chain_devices[dev_no - 1]
+            container = chain
+            index = dev_no - 1
+            prefix = "{0}.{1}.{2}".format(prefix, chain_no, dev_no)
+            i += 2
+
+        return track, device, container, index
+
+    # Nested racks deeper than this are not listed (guards against cycles).
+    _MAX_RACK_DEPTH = 16
+
+    def _chain_tree(self, rack, rack_path, depth=0):
+        """List a rack's chains and their devices with paths, recursing into racks."""
+        chain_list = []
+        for ci, chain in enumerate(rack.chains):
+            chain_devices = []
+            for di, d in enumerate(chain.devices):
+                path = "{0}.{1}.{2}".format(rack_path, ci + 1, di + 1)
+                entry = {
+                    "index": di,
+                    "path": path,
+                    "name": d.name,
+                    "class_name": d.class_name,
+                    "type": self._get_device_type(d),
+                    "is_active": d.is_active,
+                    "parameter_count": len(d.parameters),
+                }
+                if getattr(d, "can_have_chains", False) and depth < self._MAX_RACK_DEPTH:
+                    entry["chains"] = self._chain_tree(d, path, depth + 1)
+                chain_devices.append(entry)
+            chain_list.append({
+                "index": ci,
+                "name": chain.name,
+                "mute": chain.mute,
+                "solo": chain.solo,
+                "device_count": len(chain_devices),
+                "devices": chain_devices,
+            })
+        return chain_list
 
     def _find_parameter(self, device, name=None, index=None):
         """Find a parameter on a device by name or index.
