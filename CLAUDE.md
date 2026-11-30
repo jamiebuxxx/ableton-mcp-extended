@@ -11,6 +11,12 @@ Fork: jamiebuxxx/ableton-mcp-extended. `MCP_Server/server.py` is the MCP server 
   try `import mixcheck`, fall back to `from MCP_Server import mixcheck`. Keep that for new modules.
 - numpy only where needed and imported lazily (stem analysis). Live analysis is standard library only.
 - Tools expose 1-based track numbers; the Remote Script is 0-based (`_to_zero_based`).
+- Devices inside racks: `device_path` ("1.1.5" = track device 1, chain 1, device 5; nested racks
+  add `.chain.device`). It stays a 1-based string end to end; the Remote Script's
+  `_resolve_device_path` is the one parser/resolver, used by every device handler. Without
+  `device_path` the legacy `device_index`/`chain_index` path is untouched (chain_index = first
+  device of the chain). Path payloads also send `device_index: -1` so an old Remote Script fails
+  instead of acting on device 1. `get_chain_info` prints paths; snapshots store `rack_devices` by path.
 
 ## Studio conventions
 - Track names: strict snake_case, hardware names in caps (`DFAM_Kick_Dry`, `NGEN_DrmGn`).
@@ -49,6 +55,9 @@ Fork: jamiebuxxx/ableton-mcp-extended. `MCP_Server/server.py` is the MCP server 
   Live: mock `get_ableton_connection` and `analyzer_link.listen`. Patch modules through
   `server._import_*()` because tests can load both `songcheck` and `MCP_Server.songcheck`.
 - `tests/integration` needs a running Live and is deselected by default (`-m integration`).
+- Standard run: `scripts/run_tests.sh` (unit; `--integration` needs Live; extra args go to pytest).
+  Reports go to `test_reports/<timestamp>/` (summary.txt, pytest.log, junit.xml), newest at
+  `test_reports/latest`; the folder is gitignored.
 
 ## Git
 - Feature branch + PR per topic; small commits, one topic each. The user pushes/merges unless asked.

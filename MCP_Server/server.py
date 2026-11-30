@@ -257,6 +257,30 @@ def _optional_to_zero_based(index: int, field_name: str = "index") -> int | None
     return index - 1
 
 
+def _device_ref(ti: int, device_path: str) -> Dict[str, Any]:
+    """Device address by path for a Remote Script command.
+
+    The path stays 1-based; the Remote Script parses and checks it, so its
+    errors quote the path as the user wrote it. Callers use this only when a
+    device_path was given; without one they send device_index/chain_index as
+    before, so legacy calls keep the same payload.
+    """
+    # device_index -1 is a tripwire: the current Remote Script ignores it when
+    # device_path is set, but an older one (Live not restarted) would ignore the
+    # path and fall back to device_index; -1 makes it fail instead of acting on
+    # track device 1.
+    return {"track_index": ti, "device_index": -1, "device_path": (device_path or "").strip()}
+
+
+def _device_error(e: Exception) -> str:
+    """Error text, with a hint when Live still runs a Remote Script without device_path."""
+    msg = str(e)
+    if "Device index -1 out of range" in msg:
+        msg += (" (device_path needs the updated Remote Script: restart Live or reselect "
+                "the AbletonMCP control surface)")
+    return msg
+
+
 def _import_plugin_aliases():
     """Return the plugin_aliases module under either launch style.
 
@@ -1299,8 +1323,63 @@ def load_external_plugin(
 # --- Session snapshots ---
 
 
+def _snapshot_params(result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "index": p["index"],
+            "name": p["name"],
+            "value": p.get("value"),
+            "display_value": p.get("display_value"),
+            "is_enabled": p.get("is_enabled", True),
+        }
+        for p in result.get("parameters", [])
+    ]
+
+
+def _walk_chain_tree(chains: List[Dict[str, Any]]):
+    """Every device in a get_chain_info tree, depth first (nested racks included)."""
+    for c in chains:
+        for d in c.get("devices", []):
+            yield d
+            for inner in _walk_chain_tree(d.get("chains", [])):
+                yield inner
+
+
+def _capture_rack_devices(ableton: AbletonConnection, idx: int,
+                          devices: List[Dict[str, Any]]) -> List[Dict[str, Any]] | None:
+    """Parameters of every device inside the track's racks, keyed by device path.
+
+    Returns None when the rack contents could not be read by path (for example
+    Live still runs a Remote Script without device_path support), so the
+    snapshot records nothing rather than wrong devices.
+    """
+    out: List[Dict[str, Any]] = []
+    for dev in devices:
+        if dev.get("type") not in ("rack", "drum_machine"):
+            continue
+        try:
+            tree = ableton.send_command("get_chain_info", {
+                "track_index": idx, "device_index": dev["index"], "chain_index": None})
+            for d in _walk_chain_tree(tree.get("chains", [])):
+                if not d.get("path"):
+                    return None
+                params = ableton.send_command(
+                    "get_device_parameters", dict(_device_ref(idx, d["path"]), show_all=True))
+                out.append({
+                    "path": d["path"],
+                    "name": d.get("name"),
+                    "class_name": d.get("class_name"),
+                    "type": d.get("type"),
+                    "parameters": _snapshot_params(params),
+                })
+        except Exception as e:
+            logger.warning(f"Snapshot: could not read rack contents on track {idx + 1}: {e}")
+            return None
+    return out
+
+
 def _capture_session_state(ableton: AbletonConnection) -> Dict[str, Any]:
-    """Read tracks, devices and parameters from Live (sequential socket calls)."""
+    """Read tracks, devices (including inside racks) and parameters from Live."""
     session = ableton.send_command("get_session_info")
     total = int(session.get("track_count", 0)) + int(session.get("return_track_count", 0))
     tracks: List[Dict[str, Any]] = []
@@ -1318,18 +1397,9 @@ def _capture_session_state(ableton: AbletonConnection) -> Dict[str, Any]:
                 "name": dev.get("name"),
                 "class_name": dev.get("class_name"),
                 "type": dev.get("type"),
-                "parameters": [
-                    {
-                        "index": p["index"],
-                        "name": p["name"],
-                        "value": p.get("value"),
-                        "display_value": p.get("display_value"),
-                        "is_enabled": p.get("is_enabled", True),
-                    }
-                    for p in params.get("parameters", [])
-                ],
+                "parameters": _snapshot_params(params),
             })
-        tracks.append({
+        track = {
             "index": info.get("index", idx),
             "track_number": info.get("track_number", idx + 1),
             "name": info.get("name"),
@@ -1343,7 +1413,11 @@ def _capture_session_state(ableton: AbletonConnection) -> Dict[str, Any]:
             "volume": info.get("volume"),
             "panning": info.get("panning"),
             "devices": devices,
-        })
+        }
+        rack_devices = _capture_rack_devices(ableton, idx, info.get("devices", []))
+        if rack_devices is not None:
+            track["rack_devices"] = rack_devices
+        tracks.append(track)
     try:
         cues = ableton.send_command("get_cue_points").get("cue_points", [])
     except Exception:
@@ -1361,7 +1435,8 @@ def save_snapshot(ctx: Context, label: str, note: str = "") -> str:
     """Save a snapshot of the session to a snapshots/ folder next to the saved set.
 
     Records tempo, every track's name/volume/pan/mute/solo/arm, each device chain
-    and all plugin parameter values (with Live's display strings), and cue points.
+    and all plugin parameter values (with Live's display strings), including devices
+    inside racks and nested racks (by device path, e.g. "1.1.5"), and cue points.
     Not captured: audio, clips, automation, routing, colors. Unsaved sets fall back
     to ~/Music/Ableton/mcp_snapshots/_unsaved.
 
@@ -1377,12 +1452,20 @@ def save_snapshot(ctx: Context, label: str, note: str = "") -> str:
         directory = snaps.snapshot_dir_for(state["session"].get("file_path"))
         path = snaps.write_snapshot(directory, data, label)
         n_dev = sum(len(t["devices"]) for t in state["tracks"])
-        n_par = sum(len(d["parameters"]) for t in state["tracks"] for d in t["devices"])
+        n_rack = sum(len(t.get("rack_devices", [])) for t in state["tracks"])
+        n_par = sum(len(d["parameters"]) for t in state["tracks"]
+                    for d in t["devices"] + t.get("rack_devices", []))
+        missed = [t["name"] for t in state["tracks"] if "rack_devices" not in t]
         where = "next to your set" if state["session"].get("file_path") else "in the fallback folder (set is unsaved)"
-        return (
+        msg = (
             "Saved snapshot {0}\n  Location: {1} ({2})\n"
             "  Captured: {3} tracks, {4} devices, {5} parameters, {6} cue points"
         ).format(path.name, path.parent, where, len(state["tracks"]), n_dev, n_par, len(state["cue_points"]))
+        if n_rack:
+            msg += "\n  Inside racks: {0} devices (included above as parameters)".format(n_rack)
+        if missed:
+            msg += "\n  Rack contents not captured on: {0}".format(", ".join(missed[:10]))
+        return msg
     except Exception as e:
         logger.error(f"Error saving snapshot: {str(e)}")
         return f"Error saving snapshot: {str(e)}"
@@ -1442,7 +1525,7 @@ def compare_snapshot(ctx: Context, name: str = "latest", max_lines: int = 60) ->
 
 @mcp.tool()
 def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, max_lines: int = 60) -> str:
-    """Restore names, volume, pan and plugin parameters from a snapshot.
+    """Restore names, volume, pan and plugin parameters (also inside racks) from a snapshot.
 
     Dry run by default: lists what would change and changes nothing. Pass apply=True
     to make the changes. Tip: save_snapshot first so the restore itself can be undone.
@@ -1481,6 +1564,13 @@ def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, ma
                         ableton.send_command("set_track_volume", {"track_index": ti, "volume": o["value"]})
                     elif o["op"] == "set_track_panning":
                         ableton.send_command("set_track_panning", {"track_index": ti, "panning": o["value"]})
+                    elif o["op"] == "set_device_parameter" and o.get("device_path"):
+                        ableton.send_command("set_device_parameter", dict(
+                            _device_ref(ti, o["device_path"]),
+                            parameter_name=None,
+                            parameter_index=o["parameter_index"],
+                            value=o["value"],
+                        ))
                     elif o["op"] == "set_device_parameter":
                         ableton.send_command("set_device_parameter", {
                             "track_index": ti,
@@ -2621,13 +2711,16 @@ def get_device_parameters(
     chain_index: int = 0,
     category: str = "",
     show_all: bool = False,
+    device_path: str = "",
 ) -> str:
     """List parameters for a device on a track.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number on the track (1-based, default 1).
-    - chain_index: Chain number inside a rack (1-based, 0 = no chain).
+    - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
+      the first device of that chain; use device_path for any other device.
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
     - category: Filter by category name (returns detail for that category).
     - show_all: If True, return all parameters in detail mode.
 
@@ -2641,14 +2734,18 @@ def get_device_parameters(
 
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
-        di = _to_zero_based(device_index, "device_index")
-        ci = _optional_to_zero_based(chain_index, "chain_index")
-        result = ableton.send_command("get_device_parameters", {
-            "track_index": ti,
-            "device_index": di,
-            "chain_index": ci,
-            "show_all": True,  # Always get full list from RS, group MCP-side
-        })
+        if (device_path or "").strip():
+            ref = _device_ref(ti, device_path)
+        else:
+            ref = {
+                "track_index": ti,
+                "device_index": _to_zero_based(device_index, "device_index"),
+                "chain_index": _optional_to_zero_based(chain_index, "chain_index"),
+            }
+        result = ableton.send_command("get_device_parameters", dict(
+            ref,
+            show_all=True,  # Always get full list from RS, group MCP-side
+        ))
 
         device_name = result.get("device_name", "Unknown")
         params = result.get("parameters", [])
@@ -2703,7 +2800,7 @@ def get_device_parameters(
         return "\n".join(lines)
     except Exception as e:
         logger.error(f"Error getting device parameters: {str(e)}")
-        return f"Error getting device parameters: {str(e)}"
+        return f"Error getting device parameters: {_device_error(e)}"
 
 
 @mcp.tool()
@@ -2715,13 +2812,16 @@ def set_device_parameter(
     parameter_name: str = "",
     parameter_index: int = 0,
     value: float = 0.0,
+    device_path: str = "",
 ) -> str:
     """Set a device parameter value.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
-    - chain_index: Chain number inside a rack (1-based, 0 = no chain).
+    - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
+      the first device of that chain; use device_path for any other device.
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
     - parameter_name: Parameter name, friendly alias, or partial match.
     - parameter_index: Parameter number (1-based, alternative to name).
     - value: Normalized value 0.0-1.0.
@@ -2731,8 +2831,14 @@ def set_device_parameter(
 
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
-        di = _to_zero_based(device_index, "device_index")
-        ci = _optional_to_zero_based(chain_index, "chain_index")
+        if (device_path or "").strip():
+            ref = _device_ref(ti, device_path)
+        else:
+            ref = {
+                "track_index": ti,
+                "device_index": _to_zero_based(device_index, "device_index"),
+                "chain_index": _optional_to_zero_based(chain_index, "chain_index"),
+            }
         pi = _optional_to_zero_based(parameter_index, "parameter_index")
 
         # Resolve alias if parameter_name is provided
@@ -2740,26 +2846,19 @@ def set_device_parameter(
         alias_used = None
         if parameter_name:
             # First get device name for alias resolution
-            info = ableton.send_command("get_device_parameters", {
-                "track_index": ti,
-                "device_index": di,
-                "chain_index": ci,
-                "show_all": False,
-            })
+            info = ableton.send_command("get_device_parameters", dict(ref, show_all=False))
             device_name = info.get("device_name", "")
             real_name = resolve_alias(device_name, parameter_name)
             if real_name:
                 alias_used = parameter_name
                 resolved_name = real_name
 
-        result = ableton.send_command("set_device_parameter", {
-            "track_index": ti,
-            "device_index": di,
-            "chain_index": ci,
-            "parameter_name": resolved_name if resolved_name else None,
-            "parameter_index": pi,
-            "value": value,
-        })
+        result = ableton.send_command("set_device_parameter", dict(
+            ref,
+            parameter_name=resolved_name if resolved_name else None,
+            parameter_index=pi,
+            value=value,
+        ))
 
         param_name = result.get("parameter_name", "?")
         new_val = result.get("new_value", value)
@@ -2771,14 +2870,12 @@ def set_device_parameter(
         # print a stale value.
         display = None
         try:
-            fresh = ableton.send_command("get_device_parameter_display", {
-                "track_index": ti,
-                "device_index": di,
-                "chain_index": ci,
+            fresh = ableton.send_command("get_device_parameter_display", dict(
+                ref,
                 # Mirror how the write picked the parameter: name wins over index.
-                "parameter_name": param_name if resolved_name else None,
-                "parameter_index": pi,
-            })
+                parameter_name=param_name if resolved_name else None,
+                parameter_index=pi,
+            ))
             display = fresh.get("display_value")
         except Exception as e:
             logger.warning(f"Could not re-read parameter display: {str(e)}")
@@ -2794,7 +2891,7 @@ def set_device_parameter(
         return msg
     except Exception as e:
         logger.error(f"Error setting device parameter: {str(e)}")
-        return f"Error setting device parameter: {str(e)}"
+        return f"Error setting device parameter: {_device_error(e)}"
 
 
 @mcp.tool()
@@ -2804,16 +2901,20 @@ def enable_device(
     device_index: int = 0,
     device_name: str = "",
     chain_index: int = 0,
+    device_path: str = "",
 ) -> str:
     """Enable (activate) a device on a track.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
-    - device_name: Device name (alternative to device_index).
-    - chain_index: Chain number inside a rack (1-based, 0 = no chain).
+    - device_name: Device name (alternative to device_index; top-level devices only).
+    - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
+      the first device of that chain; use device_path for any other device.
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
     """
-    return _toggle_device(track_index, device_index, device_name, chain_index, True)
+    return _toggle_device(track_index, device_index, device_name, chain_index, True,
+                          device_path)
 
 
 @mcp.tool()
@@ -2823,23 +2924,34 @@ def disable_device(
     device_index: int = 0,
     device_name: str = "",
     chain_index: int = 0,
+    device_path: str = "",
 ) -> str:
     """Disable (bypass) a device on a track.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
-    - device_name: Device name (alternative to device_index).
-    - chain_index: Chain number inside a rack (1-based, 0 = no chain).
+    - device_name: Device name (alternative to device_index; top-level devices only).
+    - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
+      the first device of that chain; use device_path for any other device.
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
     """
-    return _toggle_device(track_index, device_index, device_name, chain_index, False)
+    return _toggle_device(track_index, device_index, device_name, chain_index, False,
+                          device_path)
 
 
-def _toggle_device(track_index, device_index, device_name, chain_index, enabled):
+def _toggle_device(track_index, device_index, device_name, chain_index, enabled,
+                   device_path=""):
     """Shared logic for enable/disable device."""
     try:
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
+        if (device_path or "").strip():
+            result = ableton.send_command("set_device_enabled", dict(
+                _device_ref(ti, device_path), enabled=enabled))
+            name = result.get("device_name", "?")
+            state = "enabled" if result.get("is_active", enabled) else "disabled"
+            return "{0} {1}".format(name, state)
         di = _optional_to_zero_based(device_index, "device_index")
         ci = _optional_to_zero_based(chain_index, "chain_index")
 
@@ -2870,7 +2982,27 @@ def _toggle_device(track_index, device_index, device_name, chain_index, enabled)
         return "{0} {1}".format(name, state)
     except Exception as e:
         logger.error(f"Error toggling device: {str(e)}")
-        return f"Error toggling device: {str(e)}"
+        return f"Error toggling device: {_device_error(e)}"
+
+
+def _format_chain_lines(chains: List[Dict[str, Any]], rack_path: str, indent: int = 2) -> List[str]:
+    """Indented chain/device lines with each device's path, recursing into racks."""
+    lines: List[str] = []
+    pad = " " * indent
+    for c in chains:
+        flags = (" [muted]" if c.get("mute") else "") + (" [solo]" if c.get("solo") else "")
+        devices = c.get("devices", [])
+        lines.append("{0}Chain {1}: {2}{3}{4}".format(
+            pad, c["index"] + 1, c.get("name", "?"), flags, "" if devices else " (empty)"))
+        for d in devices:
+            path = d.get("path") or "{0}.{1}.{2}".format(rack_path, c["index"] + 1, d["index"] + 1)
+            kind = "rack, " if d.get("type") in ("rack", "drum_machine") else ""
+            active = "" if d.get("is_active", True) else " [off]"
+            lines.append("{0}  {1}  {2} ({3}{4} params){5}".format(
+                pad, path, d["name"], kind, d.get("parameter_count", "?"), active))
+            if d.get("chains"):
+                lines.extend(_format_chain_lines(d["chains"], path, indent + 4))
+    return lines
 
 
 @mcp.tool()
@@ -2879,52 +3011,58 @@ def get_chain_info(
     track_index: int,
     device_index: int = 1,
     chain_index: int = 0,
+    device_path: str = "",
 ) -> str:
-    """List chains in a rack device, or devices within a specific chain.
+    """List a rack's chains and every device inside them, with device paths.
+
+    Each device line starts with its device_path, which the device tools accept
+    (get_device_parameters, set_device_parameter, enable_device, disable_device,
+    delete_device, navigate_device_preset). Nested racks are listed recursively.
+
+    device_path format: dot-separated 1-based numbers alternating device and chain,
+    ending on a device. "1" = track device 1; "1.1.5" = device 5 in chain 1 of the
+    rack at device 1; "1.1.2.1.3" = device 3 in chain 1 of a rack nested at 1.1.2.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
-    - device_index: Device number (1-based, default 1).
-    - chain_index: Chain number (1-based) to drill into. 0 = list all chains.
+    - device_index: Device number of the rack (1-based, default 1).
+    - chain_index: Chain number (1-based) to show alone. 0 = all chains.
+    - device_path: Path to the rack instead of device_index (for nested racks).
     """
     try:
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
-        di = _to_zero_based(device_index, "device_index")
         ci = _optional_to_zero_based(chain_index, "chain_index")
-        result = ableton.send_command("get_chain_info", {
-            "track_index": ti,
-            "device_index": di,
-            "chain_index": ci,
-        })
-
-        if chain_index > 0:
-            # Detail for specific chain
-            chain_name = result.get("chain_name", "?")
-            devices = result.get("devices", [])
-            lines = ["Chain '{0}' — {1} devices".format(chain_name, len(devices)), ""]
-            for d in devices:
-                active = "" if d.get("is_active", True) else " [disabled]"
-                lines.append("  {0}. {1} ({2}, {3} params){4}".format(
-                    d["index"] + 1, d["name"], d["type"],
-                    d.get("parameter_count", "?"), active))
-            return "\n".join(lines)
+        if (device_path or "").strip():
+            ref = _device_ref(ti, device_path)
+            rack_path = ref["device_path"]
         else:
-            # List all chains
-            device_name = result.get("device_name", "?")
-            chains = result.get("chains", [])
-            lines = ["{0} — {1} chains".format(device_name, len(chains)), ""]
-            for c in chains:
-                mute_str = " [muted]" if c.get("mute") else ""
-                solo_str = " [solo]" if c.get("solo") else ""
-                dev_names = ", ".join(d["name"] for d in c.get("devices", []))
-                lines.append("  {0}. {1}{2}{3}: {4} devices ({5})".format(
-                    c["index"] + 1, c["name"], mute_str, solo_str,
-                    c["device_count"], dev_names or "empty"))
+            di = _to_zero_based(device_index, "device_index")
+            ref = {"track_index": ti, "device_index": di}
+            rack_path = str(device_index)
+        result = ableton.send_command("get_chain_info", dict(ref, chain_index=ci))
+        rack_path = result.get("path") or rack_path
+        rack_name = result.get("device_name", "?")
+
+        if ci is not None:
+            chain = {"index": result.get("chain_index", ci), "name": result.get("chain_name", "?"),
+                     "devices": result.get("devices", [])}
+            n = len(chain["devices"])
+            lines = ["{0} ({1}), chain {2} '{3}': {4} device{5}".format(
+                rack_name, rack_path, ci + 1, chain["name"], n, "" if n == 1 else "s"), ""]
+            lines.extend(_format_chain_lines([chain], rack_path))
             return "\n".join(lines)
+
+        chains = result.get("chains", [])
+        lines = ["{0} ({1}): {2} chain{3}".format(
+            rack_name, rack_path, len(chains), "" if len(chains) == 1 else "s"), ""]
+        lines.extend(_format_chain_lines(chains, rack_path))
+        lines.append("")
+        lines.append("Pass a path as device_path to the device tools.")
+        return "\n".join(lines)
     except Exception as e:
         logger.error(f"Error getting chain info: {str(e)}")
-        return f"Error getting chain info: {str(e)}"
+        return f"Error getting chain info: {_device_error(e)}"
 
 
 @mcp.tool()
@@ -2969,17 +3107,25 @@ def delete_device(
     track_index: int,
     device_index: int = 0,
     device_name: str = "",
+    device_path: str = "",
 ) -> str:
-    """Delete a device from a track.
+    """Delete a device from a track, or from inside a rack with device_path.
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based).
-    - device_name: Device name (alternative to device_index).
+    - device_name: Device name (alternative to device_index; top-level devices only).
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
+      Deletes only that device; the rest of its chain stays.
     """
     try:
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
+        if (device_path or "").strip():
+            result = ableton.send_command("delete_device", _device_ref(ti, device_path))
+            return "Deleted {0} at {1}. {2} devices remaining in that chain.".format(
+                result.get("deleted_device", "device"), device_path.strip(),
+                result.get("remaining_devices", "?"))
         di = _optional_to_zero_based(device_index, "device_index")
 
         # Resolve by name if needed
@@ -3006,7 +3152,7 @@ def delete_device(
             result.get("remaining_devices", "?"))
     except Exception as e:
         logger.error(f"Error deleting device: {str(e)}")
-        return f"Error deleting device: {str(e)}"
+        return f"Error deleting device: {_device_error(e)}"
 
 
 @mcp.tool()
@@ -3097,26 +3243,30 @@ def navigate_device_preset(
     device_index: int = 1,
     chain_index: int = 0,
     direction: str = "next",
+    device_path: str = "",
 ) -> str:
     """Navigate device presets (next/previous/current).
 
     Parameters:
     - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
-    - chain_index: Chain number inside a rack (1-based, 0 = no chain).
+    - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
+      the first device of that chain; use device_path for any other device.
     - direction: "next", "previous", or "current".
+    - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
     """
     try:
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
-        di = _to_zero_based(device_index, "device_index")
-        ci = _optional_to_zero_based(chain_index, "chain_index")
-        result = ableton.send_command("navigate_preset", {
-            "track_index": ti,
-            "device_index": di,
-            "chain_index": ci,
-            "direction": direction,
-        })
+        if (device_path or "").strip():
+            ref = _device_ref(ti, device_path)
+        else:
+            ref = {
+                "track_index": ti,
+                "device_index": _to_zero_based(device_index, "device_index"),
+                "chain_index": _optional_to_zero_based(chain_index, "chain_index"),
+            }
+        result = ableton.send_command("navigate_preset", dict(ref, direction=direction))
 
         preset_name = result.get("preset_name", "?")
         preset_idx = result.get("preset_index", 0)
@@ -3130,7 +3280,7 @@ def navigate_device_preset(
             device_n, preset_name, preset_idx + 1, preset_count)
     except Exception as e:
         logger.error(f"Error navigating preset: {str(e)}")
-        return f"Error navigating preset: {str(e)}"
+        return f"Error navigating preset: {_device_error(e)}"
 
 
 # Main execution

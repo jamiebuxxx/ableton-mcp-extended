@@ -49,6 +49,7 @@ This project provides comprehensive, programmatic control over the Ableton Live 
     * Load instruments and effects from Ableton's browser by URI.
     * Get a full list of parameters for any device on a track.
     * Set and batch-set device parameters using normalized values (0.0 to 1.0).
+    * Reach any device inside racks, including nested racks, with a `device_path` such as `"1.1.5"`.
 
 * **Automation and Envelopes:**
     * Add and clear automation points for any device parameter within a clip. [This feature isn't working perfectly yet.]
@@ -227,6 +228,50 @@ Limits:
   and use `analyze_stems` for those (needs `pip install -e ".[analysis]"` for numpy).
 - **One listener at a time:** only one MCP client should listen on UDP 9879, and a song run takes as
   long as the range plays in real time.
+
+</details>
+
+<details>
+<summary><strong>🧩 Devices Inside Racks (device_path)</strong></summary>
+
+
+The device tools take an optional `device_path` that reaches any device inside a rack,
+including racks nested in racks. Format: dot-separated 1-based numbers alternating device and
+chain, ending on a device: `<device>.<chain>.<device>[.<chain>.<device>...]`.
+
+| Path | Means |
+|---|---|
+| `"1"` | Track device 1 (same as `device_index=1`) |
+| `"1.1.5"` | The rack at device 1, its chain 1, device 5 |
+| `"1.1.2.1.3"` | A rack nested at 1.1.2, its chain 1, device 3 |
+
+`get_chain_info(track, device_index)` prints every device with its path and recurses into
+nested racks:
+
+```
+Channel_Strip (1): 1 chain
+
+  Chain 1: Chain
+    1.1.1  Utility (4 params)
+    1.1.2  Simplon (12 params)
+    1.1.5  Pro-C 3 (13 params)
+    ...
+```
+
+Then, for example, `set_device_parameter(track_index=3, device_path="1.1.5", parameter_name="Threshold", value=0.4)`.
+Tools that accept it: `get_device_parameters`, `set_device_parameter`, `enable_device`,
+`disable_device`, `delete_device`, `navigate_device_preset`, `get_chain_info` (path to a rack).
+
+- When `device_path` is given it replaces `device_index`/`chain_index` (and `device_name`).
+  Without it, the tools behave as before; `chain_index` alone still reaches only the first
+  device of that chain.
+- Errors name the failing step, e.g.
+  `device_path '1.1.9': chain 1 of 'Channel_Strip' has 8 devices, no device 9`.
+- Snapshots (`save_snapshot`, `compare_snapshot`, `restore_snapshot`) record devices inside racks
+  by path and restore them by path when the rack layout still matches. Older snapshot files still
+  load; rack contents are skipped for them.
+- Needs the updated Remote Script. With an older one still loaded in Live, path calls fail with a
+  "restart Live" hint instead of touching track device 1.
 
 </details>
 
