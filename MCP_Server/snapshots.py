@@ -2,7 +2,12 @@
 
 Pure Python with no Live dependency. The MCP server gathers state from Live
 and hands it here; this module decides where files go, how they are named, and
-what differs. Snapshots live in a ``snapshots/`` folder next to the saved
+what differs.
+
+Each track holds its top-level ``devices`` and, since rack support, a flat
+``rack_devices`` list: every device inside a rack (nested racks included) keyed
+by its 1-based device path such as "1.1.5". Older snapshots have no
+``rack_devices`` key; rack contents are then neither compared nor restored. Snapshots live in a ``snapshots/`` folder next to the saved
 ``.als`` set, falling back to a central folder when the set is unsaved.
 """
 import json
@@ -117,7 +122,7 @@ def build_snapshot(label: str, note: str, session: Dict[str, Any],
         "cue_points": cue_points,
         "not_captured": [
             "audio and clip contents", "automation", "routing", "track colors",
-            "devices inside rack chains (rack macro values are captured)",
+            "rack chain mute/solo/volume",
             "plugin internal state beyond exposed parameters",
         ],
     }
@@ -204,6 +209,7 @@ def diff_state(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
             if ot.get(field) != nt.get(field):
                 lines.append("{0}: {1} {2} -> {3}".format(label, field, ot.get(field), nt.get(field)))
         lines.extend(_diff_devices(label, ot.get("devices", []), nt.get("devices", [])))
+        lines.extend(_diff_rack_devices(label, ot, nt))
     for nt in new_tracks:
         if (bool(nt.get("is_return_track")), nt["index"]) not in matched_new:
             lines.append("Track {0} '{1}': not in snapshot".format(
@@ -213,6 +219,46 @@ def diff_state(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
 
 def _device_key(dev: Dict[str, Any]) -> Tuple[str, str]:
     return (dev.get("name", ""), dev.get("class_name", ""))
+
+
+def _rack_key(dev: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (dev.get("path", ""), dev.get("name", ""), dev.get("class_name", ""))
+
+
+def _racks_comparable(old_track: Dict[str, Any], new_track: Dict[str, Any]) -> bool:
+    """Both sides recorded rack contents and the top-level chain is the same."""
+    return ("rack_devices" in old_track and "rack_devices" in new_track
+            and [_device_key(d) for d in old_track.get("devices", [])]
+            == [_device_key(d) for d in new_track.get("devices", [])])
+
+
+def _rack_summary(devs: List[Dict[str, Any]], limit: int = 8) -> str:
+    parts = ["{0} {1}".format(d.get("path", "?"), d.get("name", "?")) for d in devs[:limit]]
+    if len(devs) > limit:
+        parts.append("... {0} more".format(len(devs) - limit))
+    return ", ".join(parts) or "none"
+
+
+def _diff_rack_devices(track_label: str, old_track: Dict[str, Any],
+                       new_track: Dict[str, Any]) -> List[str]:
+    if not _racks_comparable(old_track, new_track):
+        return []
+    old_r, new_r = old_track["rack_devices"], new_track["rack_devices"]
+    if [_rack_key(d) for d in old_r] != [_rack_key(d) for d in new_r]:
+        return ["{0}: devices inside racks changed ({1} -> {2})".format(
+            track_label, _rack_summary(old_r), _rack_summary(new_r))]
+    lines: List[str] = []
+    for od, nd in zip(old_r, new_r):
+        new_by_index = {p["index"]: p for p in nd.get("parameters", [])}
+        for op in od.get("parameters", []):
+            np_ = new_by_index.get(op["index"])
+            if np_ is None or not _differs(op.get("value"), np_.get("value")):
+                continue
+            lines.append("{0} / {1} {2}: {3} {4} -> {5}".format(
+                track_label, od.get("path", "?"), od.get("name", "?"), op["name"],
+                op.get("display_value", op.get("value")),
+                np_.get("display_value", np_.get("value"))))
+    return lines
 
 
 def _diff_devices(track_label: str, old_devs: List[Dict[str, Any]],
@@ -241,7 +287,8 @@ def plan_restore(snapshot: Dict[str, Any], current: Dict[str, Any]) -> Tuple[Lis
     """Operations that would bring the current session back to the snapshot.
 
     Only values the tools can set are planned: track names (session tracks),
-    volume, pan, and device parameters. Returns (operations, skipped notes).
+    volume, pan, and device parameters, including devices inside racks (by
+    device_path) when both sides recorded them. Returns (operations, skipped notes).
     Mute/solo/arm differences are reported as skipped; there is no setter.
     """
     ops: List[Dict[str, Any]] = []
@@ -285,6 +332,29 @@ def plan_restore(snapshot: Dict[str, Any], current: Dict[str, Any]) -> Tuple[Lis
                         "value": sp["value"],
                         "describe": "{0} / {1}: {2} {3} -> {4}".format(
                             label, sd.get("name", "?"), sp["name"],
+                            cp.get("display_value", cp.get("value")),
+                            sp.get("display_value", sp.get("value")))})
+        if "rack_devices" not in st or "rack_devices" not in ct:
+            if "rack_devices" not in st and ct.get("rack_devices"):
+                skipped.append("{0}: snapshot predates rack capture; devices inside racks not restored".format(label))
+            continue
+        srack, crack = st["rack_devices"], ct["rack_devices"]
+        if [_rack_key(d) for d in srack] != [_rack_key(d) for d in crack]:
+            skipped.append("{0}: devices inside racks differ from the snapshot; their settings not restored".format(label))
+            continue
+        for sd, cd in zip(srack, crack):
+            cur_by_index = {p["index"]: p for p in cd.get("parameters", [])}
+            for sp in sd.get("parameters", []):
+                cp = cur_by_index.get(sp["index"])
+                if cp is None or not cp.get("is_enabled", True):
+                    continue
+                if _differs(sp.get("value"), cp.get("value")):
+                    ops.append({
+                        "op": "set_device_parameter", "track_number": tnum,
+                        "device_path": sd["path"], "parameter_index": sp["index"],
+                        "value": sp["value"],
+                        "describe": "{0} / {1} {2}: {3} {4} -> {5}".format(
+                            label, sd["path"], sd.get("name", "?"), sp["name"],
                             cp.get("display_value", cp.get("value")),
                             sp.get("display_value", sp.get("value")))})
     return ops, skipped
