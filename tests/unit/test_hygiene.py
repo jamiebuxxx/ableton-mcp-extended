@@ -20,8 +20,10 @@ from MCP_Server.server import session_hygiene
 ACR = hyg.acronym_set()
 
 
-def _track(num, name, devices=1, clips=0, ret=False, solo=False, arm=False, mute=False):
+def _track(num, name, devices=1, clips=0, ret=False, solo=False, arm=False, mute=False,
+           arrangement=0, group=False):
     return {"index": num - 1, "track_number": num, "name": name, "is_return_track": ret,
+            "is_group_track": group, "arrangement_clip_count": arrangement,
             "solo": solo, "arm": arm, "mute": mute, "volume": 0.85, "panning": 0.0,
             "clip_slots": [{"index": i, "has_clip": True} for i in range(clips)],
             "devices": [{"index": i, "name": "EQ", "class_name": "X"} for i in range(devices)]}
@@ -106,13 +108,26 @@ class TestAnalyze:
         res = hyg.analyze_session([_track(1, "Loop", devices=0, clips=1)], ACR)
         assert [f for f in res["flags"] if f["kind"] == "empty_track"] == []
 
+    def test_arrangement_only_track_is_not_empty(self):
+        # Regression: tracks holding only arrangement clips were flagged empty.
+        res = hyg.analyze_session([_track(1, "Lead_Vox", devices=0, clips=0, arrangement=3)], ACR)
+        assert [f for f in res["flags"] if f["kind"] == "empty_track"] == []
+
+    def test_unknown_arrangement_is_not_called_empty(self):
+        res = hyg.analyze_session([_track(1, "Lead_Vox", devices=0, clips=0, arrangement=None)], ACR)
+        assert [f for f in res["flags"] if f["kind"] == "empty_track"] == []
+
+    def test_group_track_is_never_empty(self):
+        res = hyg.analyze_session([_track(1, "Drums", devices=0, clips=0, group=True)], ACR)
+        assert [f for f in res["flags"] if f["kind"] == "empty_track"] == []
+
     def test_report_marks_preview(self):
         text = hyg.format_report(hyg.analyze_session([_track(1, "dfam kick")], ACR))
         assert text.startswith("PREVIEW - nothing changed.")
         assert "'dfam kick' -> 'DFAM_kick'" in text
 
 
-def _fake_live(tracks, file_path=""):
+def _fake_live(tracks, file_path="", arrangement=None):
     calls = []
 
     def send(command, params=None):
@@ -129,6 +144,10 @@ def _fake_live(tracks, file_path=""):
             return {"device_name": "EQ", "parameters": []}
         if command == "get_cue_points":
             return {"cue_points": []}
+        if command == "get_arrangement_info":
+            if arrangement is None:
+                raise RuntimeError("arrangement unavailable")
+            return {"tracks": [{"index": i, "clip_count": n} for i, n in arrangement.items()]}
         if command == "set_track_name":
             return {"name": params["name"]}
         raise AssertionError("Unexpected command: {0}".format(command))
@@ -181,10 +200,29 @@ class TestHygieneTool:
             assert renames == [{"track_index": 1, "name": "Long_Reverb"}]
 
     @patch('MCP_Server.server.get_ableton_connection')
+    def test_old_remote_script_arrangement_clips_are_looked_up(self, mock_conn):
+        # Older Remote Script: get_track_info has no arrangement_clip_count.
+        vox = _track(1, "Lead_Vox", devices=0, clips=0)
+        spare = _track(2, "Spare", devices=0, clips=0)
+        del vox["arrangement_clip_count"], spare["arrangement_clip_count"]
+        mock_conn.return_value, _ = _fake_live([vox, spare], arrangement={0: 5, 1: 0})
+        result = session_hygiene(MagicMock())
+        assert "Track 1 'Lead_Vox'" not in result
+        assert "Track 2 'Spare': no devices" in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_unreadable_arrangement_flags_nothing_empty(self, mock_conn):
+        vox = _track(1, "Lead_Vox", devices=0, clips=0)
+        del vox["arrangement_clip_count"]
+        mock_conn.return_value, _ = _fake_live([vox], arrangement=None)
+        result = session_hygiene(MagicMock())
+        assert "no devices" not in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
     def test_apply_report_shows_new_names_in_flags(self, mock_conn):
         with tempfile.TemporaryDirectory() as tmp:
             tracks = [_track(1, "dfam kick", devices=0, clips=0)]
             mock_conn.return_value, _ = _fake_live(tracks, file_path=str(Path(tmp) / "p" / "s.als"))
             result = session_hygiene(MagicMock(), apply=True)
-            assert "Track 1 'DFAM_kick': no devices and no clips" in result
+            assert "Track 1 'DFAM_kick': no devices, no session clips and no arrangement clips" in result
             assert "Track 1 'dfam kick': no devices" not in result

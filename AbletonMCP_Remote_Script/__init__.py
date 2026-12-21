@@ -17,6 +17,8 @@ except ImportError:
 # Constants for socket communication
 DEFAULT_PORT = 9877
 HOST = "localhost"
+# 0-based track index that means the Main (master) track in every track/device command.
+MAIN_TRACK_INDEX = -100
 
 def create_instance(c_instance):
     """Create and return the AbletonMCP script instance"""
@@ -241,7 +243,8 @@ class AbletonMCP(ControlSurface):
                                  "set_device_parameter", "set_device_enabled",
                                  "delete_device", "navigate_preset",
                                  "delete_track",
-                                 "set_track_volume", "set_track_panning"]:
+                                 "set_track_volume", "set_track_panning",
+                                 "set_track_send"]:
                 # Use a thread-safe approach with a response queue
                 response_queue = queue.Queue()
                 
@@ -283,7 +286,7 @@ class AbletonMCP(ControlSurface):
                             clip_index = params.get("clip_index", 0)
                             result = self._stop_clip(track_index, clip_index)
                         elif command_type == "start_playback":
-                            result = self._start_playback()
+                            result = self._start_playback(params.get("time"))
                         elif command_type == "stop_playback":
                             result = self._stop_playback()
                         elif command_type == "load_instrument_or_effect":
@@ -317,7 +320,8 @@ class AbletonMCP(ControlSurface):
                             ti = params.get("track_index", 0)
                             pos = params.get("position", 0.0)
                             length = params.get("length", 4.0)
-                            result = self._create_arrangement_clip(ti, pos, length)
+                            result = self._create_arrangement_clip(ti, pos, length,
+                                                                   params.get("name") or None)
                         elif command_type == "create_arrangement_audio_clip":
                             ti = params.get("track_index", 0)
                             pos = params.get("position", 0.0)
@@ -392,6 +396,10 @@ class AbletonMCP(ControlSurface):
                             ti = params.get("track_index", 0)
                             panning = params.get("panning", 0.0)
                             result = self._set_track_panning(ti, panning)
+                        elif command_type == "set_track_send":
+                            result = self._set_track_send(params.get("track_index", 0),
+                                                          params.get("send_index", 0),
+                                                          params.get("value", 0.0))
                         elif command_type == "navigate_preset":
                             ti = params.get("track_index", 0)
                             di = params.get("device_index", 0)
@@ -429,6 +437,12 @@ class AbletonMCP(ControlSurface):
             elif command_type == "get_track_volume":
                 ti = params.get("track_index", 0)
                 response["result"] = self._get_track_volume(ti)
+            elif command_type == "get_track_sends":
+                response["result"] = self._get_track_sends(params.get("track_index", 0))
+            elif command_type == "get_clip_notes":
+                response["result"] = self._get_clip_notes(
+                    params.get("track_index", 0), params.get("clip_index"),
+                    params.get("arrangement", False), params.get("clip_name"))
             elif command_type == "get_browser_item":
                 uri = params.get("uri", None)
                 path = params.get("path", None)
@@ -604,6 +618,8 @@ class AbletonMCP(ControlSurface):
         (same resolution as get_track_volume).
         """
         try:
+            if track_index == MAIN_TRACK_INDEX:
+                return self._get_main_track_info()
             session_count = len(self._song.tracks)
             all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
             if track_index < 0 or track_index >= len(all_tracks):
@@ -664,6 +680,15 @@ class AbletonMCP(ControlSurface):
 
             is_group = bool(getattr(track, "is_foldable", False))
 
+            # Arrangement clips count as content too (session_hygiene and the
+            # delete_track guard must not call an arrangement-only track empty).
+            arrangement_clip_count = None
+            if not is_group:
+                try:
+                    arrangement_clip_count = len(list(track.arrangement_clips))
+                except Exception:
+                    arrangement_clip_count = None
+
             result = {
                 "index": track_index,
                 "track_number": track_index + 1,
@@ -677,6 +702,7 @@ class AbletonMCP(ControlSurface):
                 "volume": track.mixer_device.volume.value,
                 "panning": track.mixer_device.panning.value,
                 "clip_slots": clip_slots,
+                "arrangement_clip_count": arrangement_clip_count,
                 "devices": devices
             }
             return result
@@ -684,6 +710,37 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error getting track info: " + str(e))
             raise
     
+    def _get_main_track_info(self):
+        """get_track_info for the Main (master) track: devices and mixer, no clips."""
+        track = self._song.master_track
+        devices = []
+        for device_index, device in enumerate(track.devices):
+            devices.append({
+                "index": device_index,
+                "name": device.name,
+                "class_name": device.class_name,
+                "type": self._get_device_type(device)
+            })
+        vol = track.mixer_device.volume
+        return {
+            "index": MAIN_TRACK_INDEX,
+            "track_number": "main",
+            "name": track.name,
+            "is_main_track": True,
+            "is_return_track": False,
+            "is_audio_track": False,
+            "is_midi_track": False,
+            "is_group_track": False,
+            "mute": False,
+            "solo": False,
+            "arm": None,
+            "volume": vol.value,
+            "volume_display": self._param_display(vol),
+            "panning": track.mixer_device.panning.value,
+            "clip_slots": [],
+            "devices": devices
+        }
+
     def _create_midi_track(self, index):
         """Create a new MIDI track at the specified index"""
         try:
@@ -707,10 +764,14 @@ class AbletonMCP(ControlSurface):
     def _resolve_track(self, track_index):
         """Resolve a 0-based index to a track: session tracks, then return tracks.
 
+        MAIN_TRACK_INDEX (-100) is the Main (master) track.
+
         Used by the handlers that make sense on return tracks (naming and
         device handling). Clip and arrangement handlers keep indexing
         self._song.tracks because return tracks have no clips.
         """
+        if track_index == MAIN_TRACK_INDEX:
+            return self._song.master_track
         all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
         if track_index < 0 or track_index >= len(all_tracks):
             raise IndexError("Track index {0} out of range (0-{1})".format(
@@ -744,11 +805,7 @@ class AbletonMCP(ControlSurface):
     def _get_track_volume(self, track_index):
         """Get current volume and panning for a track's mixer fader."""
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             vol_param = track.mixer_device.volume
             pan_param = track.mixer_device.panning
             return {
@@ -773,11 +830,7 @@ class AbletonMCP(ControlSurface):
             volume: normalized 0.0 (silence) to 1.0 (max). 0.85 = 0dB unity gain.
         """
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             vol_param = track.mixer_device.volume
             # Clamp to valid range
             clamped = max(vol_param.min, min(vol_param.max, float(volume)))
@@ -799,11 +852,7 @@ class AbletonMCP(ControlSurface):
             panning: -1.0 (full left) to +1.0 (full right), 0.0 = center
         """
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             pan_param = track.mixer_device.panning
             clamped = max(pan_param.min, min(pan_param.max, float(panning)))
             pan_param.value = clamped
@@ -813,6 +862,86 @@ class AbletonMCP(ControlSurface):
             }
         except Exception as e:
             self.log_message("Error setting track panning: " + str(e))
+            raise
+
+    def _send_info(self, index, param):
+        names = [rt.name for rt in self._song.return_tracks]
+        return {
+            "index": index,
+            "return_name": names[index] if index < len(names) else None,
+            "value": param.value,
+            "min": param.min,
+            "max": param.max,
+            "display": self._param_display(param),
+        }
+
+    def _get_track_sends(self, track_index):
+        """Send levels of a track (one per return track, in return order)."""
+        try:
+            track = self._resolve_track(track_index)
+            sends = list(track.mixer_device.sends)
+            return {"track_name": track.name,
+                    "sends": [self._send_info(i, p) for i, p in enumerate(sends)]}
+        except Exception as e:
+            self.log_message("Error getting track sends: " + str(e))
+            raise
+
+    def _set_track_send(self, track_index, send_index, value):
+        """Set one send level (normalized value, clamped to the send's range)."""
+        try:
+            track = self._resolve_track(track_index)
+            sends = list(track.mixer_device.sends)
+            if send_index < 0 or send_index >= len(sends):
+                raise IndexError("Send index {0} out of range (0-{1}) on track '{2}'".format(
+                    send_index, len(sends) - 1, track.name))
+            param = sends[send_index]
+            param.value = max(param.min, min(param.max, float(value)))
+            result = self._send_info(send_index, param)
+            result["track_name"] = track.name
+            return result
+        except Exception as e:
+            self.log_message("Error setting track send: " + str(e))
+            raise
+
+    def _get_clip_notes(self, track_index, clip_index, arrangement=False, clip_name=None):
+        """MIDI notes of a session clip (clip_index = slot) or an arrangement clip."""
+        try:
+            if arrangement:
+                track, clip = self._resolve_arrangement_clip(track_index, clip_index, clip_name)
+            else:
+                if track_index < 0 or track_index >= len(self._song.tracks):
+                    raise IndexError("Track index {0} out of range (0-{1})".format(
+                        track_index, len(self._song.tracks) - 1))
+                track = self._song.tracks[track_index]
+                slots = list(track.clip_slots)
+                if clip_index is None or clip_index < 0 or clip_index >= len(slots):
+                    raise IndexError("Clip slot {0} out of range on track '{1}'".format(clip_index, track.name))
+                if not slots[clip_index].has_clip:
+                    raise ValueError("Clip slot {0} on track '{1}' is empty".format(clip_index + 1, track.name))
+                clip = slots[clip_index].clip
+            if not getattr(clip, "is_midi_clip", False):
+                raise ValueError("Clip '{0}' is not a MIDI clip".format(clip.name))
+            length = float(clip.length)
+            notes = []
+            if hasattr(clip, "get_notes_extended"):
+                for n in clip.get_notes_extended(0, 128, 0.0, max(length, 1e-6) + 1e6):
+                    notes.append({"pitch": int(n.pitch), "start": float(n.start_time),
+                                  "duration": float(n.duration), "velocity": float(n.velocity),
+                                  "mute": bool(n.mute)})
+            else:
+                for pitch, start, duration, velocity, mute in clip.get_notes(0.0, 0, length + 1e6, 128):
+                    notes.append({"pitch": int(pitch), "start": float(start), "duration": float(duration),
+                                  "velocity": float(velocity), "mute": bool(mute)})
+            notes.sort(key=lambda n: (n["start"], n["pitch"]))
+            result = {"track_name": track.name, "clip_name": clip.name, "length": length,
+                      "loop_start": getattr(clip, "loop_start", None),
+                      "loop_end": getattr(clip, "loop_end", None),
+                      "notes": notes}
+            if arrangement:
+                result["start_time"] = clip.start_time
+            return result
+        except Exception as e:
+            self.log_message("Error getting clip notes: " + str(e))
             raise
 
     def _create_clip(self, track_index, clip_index, length):
@@ -974,19 +1103,56 @@ class AbletonMCP(ControlSurface):
             raise
     
     
-    def _start_playback(self):
-        """Start playing the session"""
+    def _start_playback(self, time=None):
+        """Start playing.
+
+        Song.start_playing() always starts from Live's start marker, so a position set
+        with set_song_time while stopped was ignored. When a position is given here, or
+        set_song_time ran while stopped and the playhead is still there, playback
+        continues from that position (Song.continue_playing) instead.
+        """
         try:
-            self._song.start_playing()
-            
+            pending = getattr(self, "_pending_start_time", None)
+            self._pending_start_time = None
+            if time is None and pending is not None and not self._song.is_playing:
+                # Only honour it if nobody moved the playhead since.
+                if abs(float(self._song.current_song_time) - float(pending)) < 1e-6:
+                    time = pending
+            if time is not None:
+                self._song.current_song_time = float(time)
+                if not self._song.is_playing:
+                    # Live applies a new position on its next tick; continuing in the same
+                    # tick resumes from where playback last stopped. Start one tick later.
+                    target = float(time)
+                    self._start_when_positioned(target, 8)
+                    return {"playing": True, "time": target, "scheduled": True}
+            else:
+                self._song.start_playing()
+
             result = {
-                "playing": self._song.is_playing
+                "playing": self._song.is_playing,
+                "time": self._song.current_song_time
             }
             return result
         except Exception as e:
             self.log_message("Error starting playback: " + str(e))
             raise
     
+    def _start_when_positioned(self, target, tries):
+        """continue_playing() once the playhead reads target (Live applies a new position
+        a tick later; setting it again restarts that wait, so only check here)."""
+        try:
+            at_target = abs(float(self._song.current_song_time) - target) < 1e-3
+        except Exception:
+            at_target = True
+        if at_target or tries <= 0:
+            self._song.continue_playing()
+            return
+        try:
+            self.schedule_message(1, lambda: self._start_when_positioned(target, tries - 1))
+        except Exception:
+            self._song.continue_playing()
+
     def _stop_playback(self):
         """Stop playing the session"""
         try:
@@ -1173,10 +1339,12 @@ class AbletonMCP(ControlSurface):
             self._song.view.selected_track = track
             
             devices_before = [d.name for d in track.devices]
+            device_objs_before = list(track.devices)
 
             # Load the item
             app.browser.load_item(item)
 
+            analyzer_move = self._keep_analyzer_last(track, device_objs_before)
             devices_after = [d.name for d in track.devices]
             # Names present after the load that were not there before
             # (multiset difference, so duplicate device names still count).
@@ -1194,7 +1362,8 @@ class AbletonMCP(ControlSurface):
                 "track_name": track.name,
                 "uri": item_uri,
                 "new_devices": new_devices,
-                "devices_after": devices_after
+                "devices_after": devices_after,
+                "analyzer_move": analyzer_move
             }
             return result
         except Exception as e:
@@ -1202,6 +1371,33 @@ class AbletonMCP(ControlSurface):
             self.log_message(traceback.format_exc())
             raise
     
+    def _keep_analyzer_last(self, track, devices_before):
+        """Move devices that a load put after the MCP Mix Analyzer back in front of it.
+
+        Live appends a loaded effect at the end of the chain, i.e. after the analyzer,
+        which must stay last so it hears the whole chain. Returns None when nothing had
+        to move, "moved" when it did, or an error string when Live refused.
+        """
+        devices = list(track.devices)
+        analyzers = [i for i, d in enumerate(devices) if str(d.name).startswith("MCP Mix Analyzer")]
+        if not analyzers:
+            return None
+        new = [d for d in devices if not any(d is b for b in devices_before)]
+        new = [d for d in new if not str(d.name).startswith("MCP Mix Analyzer")]
+        first_analyzer = analyzers[0]
+        late = [d for d in new if devices.index(d) > first_analyzer]
+        if not late:
+            return None
+        try:
+            for d in late:
+                current = list(track.devices)
+                target = min(i for i, x in enumerate(current) if str(x.name).startswith("MCP Mix Analyzer"))
+                self._song.move_device(d, track, target)
+            return "moved"
+        except Exception as e:
+            self.log_message("Could not move device before the analyzer: " + str(e))
+            return "error: " + str(e)
+
     def _find_browser_item_by_uri(self, browser_or_item, uri, max_depth=10, current_depth=0):
         """Find a browser item by its URI"""
         try:
@@ -1306,6 +1502,8 @@ class AbletonMCP(ControlSurface):
         """Set playback position."""
         try:
             self._song.current_song_time = time
+            # start_playback picks this up: Live's start_playing() would ignore it.
+            self._pending_start_time = None if self._song.is_playing else self._song.current_song_time
             return {"time": self._song.current_song_time}
         except Exception as e:
             self.log_message("Error setting song time: " + str(e))
@@ -1396,8 +1594,8 @@ class AbletonMCP(ControlSurface):
         if track == self._song.master_track:
             raise ValueError("Cannot create arrangement clips on master track")
 
-    def _create_arrangement_clip(self, track_index, position, length):
-        """Create MIDI clip in arrangement."""
+    def _create_arrangement_clip(self, track_index, position, length, name=None):
+        """Create MIDI clip in arrangement (optionally named)."""
         try:
             if track_index < 0 or track_index >= len(self._song.tracks):
                 raise IndexError("Track index out of range")
@@ -1409,6 +1607,8 @@ class AbletonMCP(ControlSurface):
             result = {"start_time": position, "length": length, "is_midi": True}
             for clip in track.arrangement_clips:
                 if abs(clip.start_time - position) < 0.01:
+                    if name:
+                        clip.name = name
                     result = self._get_arrangement_clip_info(clip)
                     break
             result["overlapped_clips"] = overlapped

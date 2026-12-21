@@ -84,6 +84,17 @@ def packet_to_frame(message: Dict[str, object]) -> Optional[Dict[str, object]]:
     }
 
 
+# Track ID reserved for the analyzer on the Main (master) track. Session tracks use their
+# 1-based track number, so a set with 127 or more tracks cannot also analyze the Main.
+MAIN_TRACK_ID = 127
+
+
+def split_main(summaries: Dict[int, Dict[str, object]]):
+    """(main summary or None, the other tracks' summaries) from a summarize() result."""
+    rest = dict(summaries)
+    return rest.pop(MAIN_TRACK_ID, None), rest
+
+
 def summarize(frames: List[Dict[str, object]]) -> Dict[int, Dict[str, object]]:
     """Average frames per track id (in the power domain for levels, max for peaks)."""
     by_track: Dict[int, List[Dict[str, object]]] = {}

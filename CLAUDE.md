@@ -18,6 +18,14 @@ Fork: jamiebuxxx/ableton-mcp-extended. `MCP_Server/server.py` is the MCP server 
   device of the chain). Path payloads also send `device_index: -1` so an old Remote Script fails
   instead of acting on device 1. `get_chain_info` prints paths; snapshots store `rack_devices` by path.
 
+- The Main (master) track: tools take `track_index="main"`; `_track_ref` maps it to
+  `MAIN_TRACK_INDEX` (-100), which the Remote Script's `_resolve_track` turns into
+  `song.master_track`. The Main analyzer uses the reserved Track ID 127 (`analyzer_link.MAIN_TRACK_ID`)
+  and is reported apart from the tracks.
+- Loads keep the MCP Mix Analyzer last (`_keep_analyzer_last`, via `Song.move_device`).
+- Playback: `start_playing()` ignores a position set while stopped, so the Remote Script remembers
+  it and uses `continue_playing()`.
+
 ## Studio conventions
 - Track names: strict snake_case, hardware names in caps (`DFAM_Kick_Dry`, `NGEN_DrmGn`).
   Hyphenated hardware names stay whole: `OP-XY`, never `OP_XY`.
@@ -25,6 +33,9 @@ Fork: jamiebuxxx/ableton-mcp-extended. `MCP_Server/server.py` is the MCP server 
   stems go to Mixbus 12 afterwards. Mix checks judge post-fader levels by default;
   `levels="pre"` is an opt-in gain-staging pass.
 - Never auto-assign roles or hide flags; the user confirms via `mixcheck_accept`.
+- Faders never above 0 dB: `set_track_volume` refuses > 0.85 unless `allow_above_0db=True`.
+- Empty tracks: only when no devices, no session clips and no arrangement clips (unknown = not empty).
+  `delete_track` refuses tracks with content unless `confirm_has_content=True`.
 
 ## Talking to Live
 - All Live commands must be serialized. `AbletonConnection.send_command` and

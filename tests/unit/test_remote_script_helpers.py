@@ -618,3 +618,147 @@ class TestClipHandlersStillSessionOnly:
             pass
         else:
             raise AssertionError("expected IndexError")
+
+
+class TestMainTrack:
+    def _script(self):
+        main = _ReturnTrack("Main", devices=[])
+        dev = MagicMock()
+        dev.name = "Glue Compressor"
+        dev.class_name = "GlueCompressor"
+        main.devices = [dev]
+        main.mixer_device.volume.value = 0.85
+        main.mixer_device.panning.value = 0.0
+        script = _make_script([_NormalTrack("Kick")])
+        script._song.master_track = main
+        script._param_display = lambda p: "0.0 dB"
+        script._get_device_type = lambda d: "audio_effect"
+        return script, main
+
+    def test_resolve_track_reaches_main(self):
+        from AbletonMCP_Remote_Script import MAIN_TRACK_INDEX
+        script, main = self._script()
+        assert script._resolve_track(MAIN_TRACK_INDEX) is main
+
+    def test_get_track_info_on_main_lists_devices(self):
+        from AbletonMCP_Remote_Script import MAIN_TRACK_INDEX
+        script, _ = self._script()
+        info = script._get_track_info(MAIN_TRACK_INDEX)
+        assert info["is_main_track"] is True
+        assert info["track_number"] == "main"
+        assert [d["name"] for d in info["devices"]] == ["Glue Compressor"]
+        assert info["clip_slots"] == []
+
+    def test_track_volume_reaches_main(self):
+        from AbletonMCP_Remote_Script import MAIN_TRACK_INDEX
+        script, _ = self._script()
+        assert script._get_track_volume(MAIN_TRACK_INDEX)["track_name"] == "Main"
+
+    def test_other_negative_index_still_rejected(self):
+        import pytest
+        script, _ = self._script()
+        with pytest.raises(IndexError):
+            script._resolve_track(-1)
+
+
+class TestTrackInfoArrangementCount:
+    def test_counts_arrangement_clips(self):
+        script = _make_script([_NormalTrack("Vox", arrangement_clips=[object(), object()])])
+        script._get_device_type = lambda d: "x"
+        assert script._get_track_info(0)["arrangement_clip_count"] == 2
+
+    def test_group_has_no_count(self):
+        script = _make_script([_GroupTrack("Bus")])
+        script._get_device_type = lambda d: "x"
+        assert script._get_track_info(0)["arrangement_clip_count"] is None
+
+
+class TestKeepAnalyzerLast:
+    def _dev(self, name):
+        d = MagicMock()
+        d.name = name
+        return d
+
+    def _script(self, devices):
+        track = _NormalTrack("Vox")
+        track.devices = devices
+        script = _make_script([track])
+
+        def move(device, target, index):
+            target.devices.remove(device)
+            target.devices.insert(index, device)
+        script._song.move_device = MagicMock(side_effect=move)
+        return script, track
+
+    def test_new_effect_moves_in_front_of_analyzer(self):
+        eq, an, comp = self._dev("EQ Eight"), self._dev("MCP Mix Analyzer"), self._dev("Pro-C 3")
+        script, track = self._script([eq, an, comp])
+        assert script._keep_analyzer_last(track, [eq, an]) == "moved"
+        assert [d.name for d in track.devices] == ["EQ Eight", "Pro-C 3", "MCP Mix Analyzer"]
+
+    def test_no_analyzer_means_no_move(self):
+        eq, comp = self._dev("EQ Eight"), self._dev("Pro-C 3")
+        script, track = self._script([eq, comp])
+        assert script._keep_analyzer_last(track, [eq]) is None
+        script._song.move_device.assert_not_called()
+
+    def test_loading_the_analyzer_itself_is_left_alone(self):
+        eq, an = self._dev("EQ Eight"), self._dev("MCP Mix Analyzer")
+        script, track = self._script([eq, an])
+        assert script._keep_analyzer_last(track, [eq]) is None
+
+    def test_refusal_is_reported(self):
+        an, comp = self._dev("MCP Mix Analyzer"), self._dev("Pro-C 3")
+        script, track = self._script([an, comp])
+        script._song.move_device = MagicMock(side_effect=RuntimeError("nope"))
+        script.log_message = lambda msg: None
+        assert script._keep_analyzer_last(track, [an]).startswith("error")
+
+
+class TestPlaybackPosition:
+    def _script(self, playing=False):
+        script = _make_script([_NormalTrack("Kick")])
+        song = script._song
+        song.is_playing = playing
+        song.current_song_time = 0.0
+
+        def cont():
+            song.is_playing = True
+        song.continue_playing = MagicMock(side_effect=cont)
+        song.start_playing = MagicMock(side_effect=cont)
+        script.schedule_message = lambda ticks, fn: fn()
+        return script, song
+
+    def test_set_time_while_stopped_then_play_starts_there(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        script._start_playback()
+        song.continue_playing.assert_called_once()
+        song.start_playing.assert_not_called()
+        assert song.current_song_time == 64.0
+
+    def test_explicit_time_starts_there(self):
+        script, song = self._script()
+        result = script._start_playback(32.0)
+        song.continue_playing.assert_called_once()
+        assert result["time"] == 32.0
+
+    def test_plain_play_uses_start_marker(self):
+        script, song = self._script()
+        script._start_playback()
+        song.start_playing.assert_called_once()
+
+    def test_playhead_moved_by_hand_wins(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        song.current_song_time = 8.0  # user clicked elsewhere in Live
+        script._start_playback()
+        song.start_playing.assert_called_once()
+
+    def test_pending_position_is_used_once(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        script._start_playback()
+        song.is_playing = False
+        script._start_playback()
+        assert song.start_playing.call_count == 1
