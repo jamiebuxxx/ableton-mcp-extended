@@ -664,6 +664,15 @@ class AbletonMCP(ControlSurface):
 
             is_group = bool(getattr(track, "is_foldable", False))
 
+            # Arrangement clips count as content too (session_hygiene and the
+            # delete_track guard must not call an arrangement-only track empty).
+            arrangement_clip_count = None
+            if not is_group:
+                try:
+                    arrangement_clip_count = len(list(track.arrangement_clips))
+                except Exception:
+                    arrangement_clip_count = None
+
             result = {
                 "index": track_index,
                 "track_number": track_index + 1,
@@ -677,6 +686,7 @@ class AbletonMCP(ControlSurface):
                 "volume": track.mixer_device.volume.value,
                 "panning": track.mixer_device.panning.value,
                 "clip_slots": clip_slots,
+                "arrangement_clip_count": arrangement_clip_count,
                 "devices": devices
             }
             return result

@@ -69,11 +69,34 @@ def normalize_track_name(name: str, acronyms: frozenset) -> str:
     return result
 
 
+def track_content(track: Dict[str, Any]) -> Dict[str, Any]:
+    """What a get_track_info result holds, for empty-track checks and delete guards.
+
+    ``arrangement_clips`` is None when the arrangement was not read (older Remote
+    Script and no arrangement lookup merged in), which means "unknown", never "none".
+    """
+    session_clips = sum(1 for slot in track.get("clip_slots", []) if slot.get("has_clip"))
+    arr = track.get("arrangement_clip_count")
+    return {
+        "devices": len(track.get("devices") or []),
+        "session_clips": session_clips,
+        "arrangement_clips": None if arr is None else int(arr),
+    }
+
+
 def _is_empty_track(track: Dict[str, Any]) -> bool:
-    if track.get("is_return_track"):
-        return False  # returns exist to host effects; an empty one is still intentional enough
-    has_clip = any(slot.get("has_clip") for slot in track.get("clip_slots", []))
-    return not track.get("devices") and not has_clip
+    """True only when the track is known to hold nothing.
+
+    Return tracks and group tracks are never empty (groups hold their children).
+    A track whose arrangement was not read is not called empty: arrangement-only
+    tracks used to be reported empty because only session slots were checked.
+    """
+    if track.get("is_return_track") or track.get("is_group_track"):
+        return False
+    c = track_content(track)
+    if c["arrangement_clips"] is None:
+        return False
+    return c["devices"] == 0 and c["session_clips"] == 0 and c["arrangement_clips"] == 0
 
 
 def analyze_session(tracks: List[Dict[str, Any]], acronyms: frozenset) -> Dict[str, Any]:
@@ -139,7 +162,7 @@ def analyze_session(tracks: List[Dict[str, Any]], acronyms: frozenset) -> Dict[s
                           "detail": "muted; make sure it should stay out of the stems"})
         if _is_empty_track(t):
             flags.append({"kind": "empty_track", "track_number": tnum, "name": shown,
-                          "detail": "no devices and no clips; delete it if it is unused (never done automatically)"})
+                          "detail": "no devices, no session clips and no arrangement clips; delete it if it is unused (never done automatically)"})
 
     flagged_tracks = {f["track_number"] for f in flags} | {r["track_number"] for r in renames}
     ok = len([t for t in tracks if t.get("track_number", t.get("index", 0) + 1) not in flagged_tracks])

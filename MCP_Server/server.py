@@ -1597,6 +1597,32 @@ def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, ma
 # --- Session hygiene ---
 
 
+def _merge_arrangement_counts(ableton, tracks):
+    """Fill in arrangement_clip_count on session tracks that lack it.
+
+    An older Remote Script's get_track_info does not report arrangement clips, so
+    one get_arrangement_info call fills them in. If that fails the count stays
+    missing, which the hygiene module treats as unknown (never as empty).
+    """
+    missing = [t for t in tracks
+               if not t.get("is_return_track") and not t.get("is_group_track")
+               and t.get("arrangement_clip_count") is None]
+    if not missing:
+        return tracks
+    try:
+        arr = ableton.send_command("get_arrangement_info", {"track_index": -1})
+        counts = {int(t["index"]): int(t.get("clip_count", len(t.get("arrangement_clips", []))))
+                  for t in arr.get("tracks", [])}
+    except Exception as e:
+        logger.warning("Could not read arrangement clips for hygiene: %s", e)
+        return tracks
+    for t in missing:
+        idx = t.get("index", t.get("track_number", 0) - 1)
+        if idx in counts:
+            t["arrangement_clip_count"] = counts[idx]
+    return tracks
+
+
 @mcp.tool()
 def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "") -> str:
     """Check the session against the studio naming rules and housekeeping basics.
@@ -1608,7 +1634,8 @@ def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "")
     and special characters become underscores) with known hardware acronyms in caps
     (OPXY, DFAM, P12, MPC, ZOIA, ...). Flags, without changing anything: Live default
     names (e.g. 5-MIDI), names that would collide, solo/armed/muted tracks, and empty
-    tracks. Return tracks keep Live's A-/B- prefix.
+    tracks (no devices, no session clips and no arrangement clips; group and return
+    tracks are never called empty). Return tracks keep Live's A-/B- prefix.
 
     Parameters:
     - apply: If True, save a snapshot then apply the renames; otherwise preview only.
@@ -1620,6 +1647,7 @@ def session_hygiene(ctx: Context, apply: bool = False, extra_acronyms: str = "")
         session = ableton.send_command("get_session_info")
         total = int(session.get("track_count", 0)) + int(session.get("return_track_count", 0))
         tracks = [ableton.send_command("get_track_info", {"track_index": i}) for i in range(total)]
+        _merge_arrangement_counts(ableton, tracks)
         acronyms = hyg.acronym_set(hyg.parse_acronyms(extra_acronyms))
         result = hyg.analyze_session(tracks, acronyms)
         if not apply:
@@ -3185,17 +3213,43 @@ def get_track_deletion_status(ctx: Context) -> str:
         return f"Error checking track deletion status: {str(e)}"
 
 
+def _delete_block_reason(track):
+    """Why delete_track should refuse this track without confirmation, or ""."""
+    if track.get("is_group_track"):
+        return "is a group track (deleting it also deletes the tracks inside)"
+    c = _import_hygiene().track_content(track)
+    parts = []
+    if c["devices"]:
+        parts.append("{0} device(s)".format(c["devices"]))
+    if c["session_clips"]:
+        parts.append("{0} session clip(s)".format(c["session_clips"]))
+    if c["arrangement_clips"]:
+        parts.append("{0} arrangement clip(s)".format(c["arrangement_clips"]))
+    if parts:
+        return "has " + ", ".join(parts)
+    if c["arrangement_clips"] is None:
+        return "could not be checked for arrangement clips"
+    return ""
+
+
 @mcp.tool()
 def delete_track(
     ctx: Context,
     track_index: int = 0,
     track_name: str = "",
+    confirm_has_content: bool = False,
 ) -> str:
     """Delete a track from the Ableton session.
+
+    Safety: a track that holds anything (devices, session clips or arrangement
+    clips), a group track, or a track whose arrangement could not be read is
+    refused unless confirm_has_content=True. Only pass that after the user has
+    confirmed this specific track should go.
 
     Parameters:
     - track_index: Track number (1-based). Use 0 to resolve by name instead.
     - track_name: Track name (alternative to track_index). If both are given, track_index takes priority.
+    - confirm_has_content: Delete even though the track has content (user confirmed).
     """
     try:
         ableton = get_ableton_connection()
@@ -3225,6 +3279,15 @@ def delete_track(
             ti = matched_index
         else:
             ti = _to_zero_based(track_index, "track_index")
+
+        if not confirm_has_content:
+            t = ableton.send_command("get_track_info", {"track_index": ti})
+            _merge_arrangement_counts(ableton, [t])
+            reason = _delete_block_reason(t)
+            if reason:
+                return ("Not deleted: track {0} '{1}' {2}. If the user confirmed this track "
+                        "should go, call again with confirm_has_content=True.").format(
+                            ti + 1, t.get("name", "?"), reason)
 
         result = ableton.send_command("delete_track", {"track_index": ti})
         return "Deleted track '{0}'. {1} tracks remaining.".format(

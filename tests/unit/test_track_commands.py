@@ -61,7 +61,7 @@ class TestDeleteTrackBehavior:
         ]
         mock_conn.return_value = mock_ableton
 
-        result = delete_track(MagicMock(), track_index=2)
+        result = delete_track(MagicMock(), track_index=2, confirm_has_content=True)
 
         assert "Deleted track 'Bass'" in result
         calls = mock_ableton.send_command.call_args_list
@@ -79,7 +79,8 @@ class TestDeleteTrackBehavior:
         ]
         mock_conn.return_value = mock_ableton
 
-        result = delete_track(MagicMock(), track_index=0, track_name="Bass")
+        result = delete_track(MagicMock(), track_index=0, track_name="Bass",
+                              confirm_has_content=True)
 
         assert "Deleted track 'Bass'" in result
         delete_call = mock_ableton.send_command.call_args_list[-1]
@@ -166,3 +167,57 @@ class TestTrackVolumeDisplay:
 
         assert "Volume: 0.7000 (range 0.00–1.00)\n" in result
         assert "Live shows" not in result
+
+
+def _info(name, devices=0, session_clips=0, arrangement=None, group=False):
+    return {"index": 1, "track_number": 2, "name": name, "is_group_track": group,
+            "devices": [{"name": "EQ"}] * devices,
+            "clip_slots": [{"has_clip": True}] * session_clips,
+            "arrangement_clip_count": arrangement}
+
+
+class TestDeleteTrackContentGuard:
+    """Tracks with content are refused unless the user confirmed."""
+
+    def _run(self, info, arrangement_reply=None, **kw):
+        mock_ableton = MagicMock()
+        replies = {"get_session_info": {"track_count": 3},
+                   "get_track_info": info,
+                   "get_arrangement_info": arrangement_reply or {"tracks": []},
+                   "delete_track": {"deleted_track": info["name"], "remaining_tracks": 2}}
+        mock_ableton.send_command.side_effect = lambda cmd, params=None: replies[cmd]
+        with patch('MCP_Server.server.get_ableton_connection', return_value=mock_ableton):
+            result = delete_track(MagicMock(), track_index=2, **kw)
+        cmds = [c[0][0] for c in mock_ableton.send_command.call_args_list]
+        return result, cmds
+
+    def test_arrangement_only_track_is_refused(self):
+        result, cmds = self._run(_info("Vox", arrangement=4))
+        assert "Not deleted" in result and "4 arrangement clip(s)" in result
+        assert "delete_track" not in cmds
+
+    def test_arrangement_counts_are_read_when_the_remote_script_omits_them(self):
+        reply = {"tracks": [{"index": 1, "clip_count": 2}]}
+        result, cmds = self._run(_info("Vox"), arrangement_reply=reply)
+        assert "2 arrangement clip(s)" in result
+        assert "delete_track" not in cmds
+
+    def test_unreadable_arrangement_is_refused(self):
+        result, cmds = self._run(_info("Vox"))
+        assert "could not be checked" in result
+        assert "delete_track" not in cmds
+
+    def test_group_track_is_refused(self):
+        result, cmds = self._run(_info("Drums", group=True))
+        assert "group track" in result
+        assert "delete_track" not in cmds
+
+    def test_truly_empty_track_is_deleted(self):
+        result, cmds = self._run(_info("Spare", arrangement=0))
+        assert "Deleted track 'Spare'" in result
+        assert cmds[-1] == "delete_track"
+
+    def test_confirmed_delete_skips_the_guard(self):
+        result, cmds = self._run(_info("Vox", devices=2, arrangement=4), confirm_has_content=True)
+        assert "Deleted track 'Vox'" in result
+        assert "get_track_info" not in cmds
