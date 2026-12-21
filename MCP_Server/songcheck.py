@@ -590,7 +590,7 @@ class SongJob:
                 self._send("set_arrangement_loop", {"enabled": False})
             start_beat, end_beat = self.meta["start_beat"], self.meta["end_beat"]
             self._send("set_song_time", {"time": start_beat})
-            self._send("start_playback", {"time": start_beat})
+            self._send("start_playback")
             pos, index, total_frames = start_beat, 0, 0
             beats_per_second = self.meta.get("tempo", 120.0) / 60.0
             last_poll = self._clock()

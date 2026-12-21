@@ -1124,14 +1124,7 @@ class AbletonMCP(ControlSurface):
                     # Live applies a new position on its next tick; continuing in the same
                     # tick resumes from where playback last stopped. Start one tick later.
                     target = float(time)
-
-                    def _go():
-                        self._song.current_song_time = target
-                        self._song.continue_playing()
-                    try:
-                        self.schedule_message(1, _go)
-                    except Exception:
-                        _go()
+                    self._start_when_positioned(target, 8)
                     return {"playing": True, "time": target, "scheduled": True}
             else:
                 self._song.start_playing()
@@ -1145,6 +1138,21 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error starting playback: " + str(e))
             raise
     
+    def _start_when_positioned(self, target, tries):
+        """continue_playing() once the playhead reads target (Live applies a new position
+        a tick later; setting it again restarts that wait, so only check here)."""
+        try:
+            at_target = abs(float(self._song.current_song_time) - target) < 1e-3
+        except Exception:
+            at_target = True
+        if at_target or tries <= 0:
+            self._song.continue_playing()
+            return
+        try:
+            self.schedule_message(1, lambda: self._start_when_positioned(target, tries - 1))
+        except Exception:
+            self._song.continue_playing()
+
     def _stop_playback(self):
         """Stop playing the session"""
         try:

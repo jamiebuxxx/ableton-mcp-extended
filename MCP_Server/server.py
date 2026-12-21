@@ -1003,10 +1003,11 @@ def start_playback(ctx: Context, bar: int = 0, beat: float = -1.0) -> str:
     """
     try:
         ableton = get_ableton_connection()
-        params = {}
         if bar > 0 or beat >= 0:
-            params["time"] = _convert_bar_to_beat(bar, max(beat, 0.0))
-        result = ableton.send_command("start_playback", params or None)
+            # Position first, as its own command: Live applies a new playhead position on
+            # its next tick, and the Remote Script then starts from it.
+            ableton.send_command("set_song_time", {"time": _convert_bar_to_beat(bar, max(beat, 0.0))})
+        result = ableton.send_command("start_playback")
         if isinstance(result, dict) and result.get("time") is not None:
             num, denom = _get_time_signature()
             return "Started playback at bar {0} (beat {1:g})".format(

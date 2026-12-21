@@ -125,3 +125,17 @@ class TestAnalyzerMoveNote:
 
     def test_nothing(self):
         assert server._analyzer_move_note({"analyzer_move": None}) == ""
+
+
+class TestStartPlaybackAtBar:
+    @patch('MCP_Server.server._get_time_signature', return_value=(4, 4))
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_positions_first_then_starts(self, mock_conn, _sig):
+        conn = MagicMock()
+        conn.send_command.side_effect = lambda cmd, params=None: {"time": 8.0} if cmd == "start_playback" else {}
+        mock_conn.return_value = conn
+        result = server.start_playback(MagicMock(), bar=3)
+        cmds = [c[0] for c in conn.send_command.call_args_list]
+        assert cmds[0] == ("set_song_time", {"time": 8.0})
+        assert cmds[1] == ("start_playback",)
+        assert "bar 3" in result
