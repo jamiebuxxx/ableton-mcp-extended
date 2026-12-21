@@ -17,6 +17,8 @@ except ImportError:
 # Constants for socket communication
 DEFAULT_PORT = 9877
 HOST = "localhost"
+# 0-based track index that means the Main (master) track in every track/device command.
+MAIN_TRACK_INDEX = -100
 
 def create_instance(c_instance):
     """Create and return the AbletonMCP script instance"""
@@ -604,6 +606,8 @@ class AbletonMCP(ControlSurface):
         (same resolution as get_track_volume).
         """
         try:
+            if track_index == MAIN_TRACK_INDEX:
+                return self._get_main_track_info()
             session_count = len(self._song.tracks)
             all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
             if track_index < 0 or track_index >= len(all_tracks):
@@ -694,6 +698,37 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error getting track info: " + str(e))
             raise
     
+    def _get_main_track_info(self):
+        """get_track_info for the Main (master) track: devices and mixer, no clips."""
+        track = self._song.master_track
+        devices = []
+        for device_index, device in enumerate(track.devices):
+            devices.append({
+                "index": device_index,
+                "name": device.name,
+                "class_name": device.class_name,
+                "type": self._get_device_type(device)
+            })
+        vol = track.mixer_device.volume
+        return {
+            "index": MAIN_TRACK_INDEX,
+            "track_number": "main",
+            "name": track.name,
+            "is_main_track": True,
+            "is_return_track": False,
+            "is_audio_track": False,
+            "is_midi_track": False,
+            "is_group_track": False,
+            "mute": False,
+            "solo": False,
+            "arm": None,
+            "volume": vol.value,
+            "volume_display": self._param_display(vol),
+            "panning": track.mixer_device.panning.value,
+            "clip_slots": [],
+            "devices": devices
+        }
+
     def _create_midi_track(self, index):
         """Create a new MIDI track at the specified index"""
         try:
@@ -717,10 +752,14 @@ class AbletonMCP(ControlSurface):
     def _resolve_track(self, track_index):
         """Resolve a 0-based index to a track: session tracks, then return tracks.
 
+        MAIN_TRACK_INDEX (-100) is the Main (master) track.
+
         Used by the handlers that make sense on return tracks (naming and
         device handling). Clip and arrangement handlers keep indexing
         self._song.tracks because return tracks have no clips.
         """
+        if track_index == MAIN_TRACK_INDEX:
+            return self._song.master_track
         all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
         if track_index < 0 or track_index >= len(all_tracks):
             raise IndexError("Track index {0} out of range (0-{1})".format(
@@ -754,11 +793,7 @@ class AbletonMCP(ControlSurface):
     def _get_track_volume(self, track_index):
         """Get current volume and panning for a track's mixer fader."""
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             vol_param = track.mixer_device.volume
             pan_param = track.mixer_device.panning
             return {
@@ -783,11 +818,7 @@ class AbletonMCP(ControlSurface):
             volume: normalized 0.0 (silence) to 1.0 (max). 0.85 = 0dB unity gain.
         """
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             vol_param = track.mixer_device.volume
             # Clamp to valid range
             clamped = max(vol_param.min, min(vol_param.max, float(volume)))
@@ -809,11 +840,7 @@ class AbletonMCP(ControlSurface):
             panning: -1.0 (full left) to +1.0 (full right), 0.0 = center
         """
         try:
-            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
-            if track_index < 0 or track_index >= len(all_tracks):
-                raise IndexError("Track index {0} out of range (0-{1})".format(
-                    track_index, len(all_tracks) - 1))
-            track = all_tracks[track_index]
+            track = self._resolve_track(track_index)
             pan_param = track.mixer_device.panning
             clamped = max(pan_param.min, min(pan_param.max, float(panning)))
             pan_param.value = clamped

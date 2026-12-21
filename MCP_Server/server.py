@@ -242,6 +242,23 @@ def _to_zero_based(index: int, field_name: str = "index") -> int:
     return index - 1
 
 
+MAIN_TRACK_INDEX = -100  # Remote Script's index for the Main (master) track
+UNITY_FADER = 0.85  # normalized fader value for 0 dB
+
+
+def _track_ref(track_index) -> int:
+    """1-based track number, or "main"/"master" for the Main track, to the Remote Script index."""
+    if isinstance(track_index, str):
+        text = track_index.strip().lower()
+        if text in ("main", "master"):
+            return MAIN_TRACK_INDEX
+        try:
+            track_index = int(text)
+        except ValueError:
+            raise ValueError('track_index must be a track number (1-based) or "main", got {0!r}'.format(track_index))
+    return _to_zero_based(int(track_index), "track_index")
+
+
 def _optional_to_zero_based(index: int, field_name: str = "index") -> int | None:
     """Convert an optional 1-based index to 0-based.
 
@@ -511,7 +528,7 @@ def get_session_info(ctx: Context) -> str:
         return f"Error getting session info: {str(e)}"
 
 @mcp.tool()
-def get_track_info(ctx: Context, track_index: int) -> str:
+def get_track_info(ctx: Context, track_index: Union[int, str]) -> str:
     """
     Get detailed information about a specific track in Ableton.
 
@@ -520,11 +537,11 @@ def get_track_info(ctx: Context, track_index: int) -> str:
     other tools; "index" is the Remote Script's 0-based index.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         result = ableton.send_command("get_track_info", {"track_index": ti})
         return json.dumps(result, indent=2)
     except Exception as e:
@@ -568,7 +585,7 @@ def set_track_name(ctx: Context, track_index: int, name: str) -> str:
 
 
 @mcp.tool()
-def get_track_volume(ctx: Context, track_index: int) -> str:
+def get_track_volume(ctx: Context, track_index: Union[int, str]) -> str:
     """Get the current fader volume and panning for a track.
 
     Returns the raw normalized value, its min/max range, and the panning.
@@ -576,11 +593,11 @@ def get_track_volume(ctx: Context, track_index: int) -> str:
     understand the current state.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         result = ableton.send_command("get_track_volume", {"track_index": ti})
         vol = result.get("volume", 0)
         pan = result.get("panning", 0)
@@ -603,7 +620,8 @@ def get_track_volume(ctx: Context, track_index: int) -> str:
 
 
 @mcp.tool()
-def set_track_volume(ctx: Context, track_index: int, volume: float) -> str:
+def set_track_volume(ctx: Context, track_index: Union[int, str], volume: float,
+                     allow_above_0db: bool = False) -> str:
     """Set the mixer fader volume for a track directly.
 
     This controls the actual track fader, not any device parameter.
@@ -614,12 +632,18 @@ def set_track_volume(ctx: Context, track_index: int, volume: float) -> str:
       1.0   = maximum (~+6 dB)
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - volume: Normalized volume 0.0–1.0. Use 0.85 for unity (0 dB).
+    - allow_above_0db: Studio rule: faders never go above 0 dB (add level with clip gain or a
+      Utility instead). Values above 0.85 are refused unless the user explicitly asked for it.
     """
     try:
+        if float(volume) > UNITY_FADER + 1e-6 and not allow_above_0db:
+            return ("Not set: {0:.4f} is above 0 dB (0.85). Studio rule: faders stay at or below 0 dB; "
+                    "add level with clip gain or a Utility device. Pass allow_above_0db=True only if "
+                    "the user asked for it.").format(float(volume))
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         result = ableton.send_command("set_track_volume", {
             "track_index": ti,
             "volume": volume,
@@ -636,16 +660,16 @@ def set_track_volume(ctx: Context, track_index: int, volume: float) -> str:
 
 
 @mcp.tool()
-def set_track_panning(ctx: Context, track_index: int, panning: float) -> str:
+def set_track_panning(ctx: Context, track_index: Union[int, str], panning: float) -> str:
     """Set the mixer panning for a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Use "main" for the Main (master) track.
     - panning: -1.0 = full left, 0.0 = center, +1.0 = full right.
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         result = ableton.send_command("set_track_panning", {
             "track_index": ti,
             "panning": panning,
@@ -754,17 +778,17 @@ def set_tempo(ctx: Context, tempo: float) -> str:
 
 
 @mcp.tool()
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
+def load_instrument_or_effect(ctx: Context, track_index: Union[int, str], uri: str) -> str:
     """
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116').
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         result = ableton.send_command("load_browser_item", {
             "track_index": ti,
             "item_uri": uri
@@ -1252,7 +1276,7 @@ def list_external_plugins(
 @mcp.tool()
 def load_external_plugin(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     plugin_name: str,
     exact_match: bool = False,
     refresh_cache: bool = False,
@@ -1260,7 +1284,7 @@ def load_external_plugin(
     """Load an external plugin onto a track by plugin name (no URI required).
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - plugin_name: Plugin name to match (e.g., "FabFilter Pro-Q 3").
     - exact_match: If True, require exact normalized name match.
     - refresh_cache: If True, force a rescan before matching.
@@ -1270,7 +1294,7 @@ def load_external_plugin(
             return "Error: plugin_name is required."
 
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         plugins = _get_cached_external_plugins(ableton, force_refresh=refresh_cache)
 
         plugins = _dedupe_plugin_formats(plugins)
@@ -1839,7 +1863,9 @@ def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, 
     effects) and passes audio through untouched.
 
     Parameters:
-    - tracks: "all" (every session track) or a list of 1-based track numbers like "1,3,4".
+    - tracks: "all" (every session track), a list of 1-based track numbers like "1,3,4", and/or
+      "main" for the Main track (e.g. "all,main"). The Main analyzer uses Track ID 127 and is
+      reported on its own (peak and headroom), never mixed in with the tracks.
     - sample_rate: 48000 or 44100; picks the matching build. Use the session's rate.
     - replace: If True, remove any analyzer already on a track and load a fresh one (use this
       to switch builds); otherwise tracks that already have one are only re-numbered.
@@ -1847,22 +1873,34 @@ def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, 
     try:
         ableton = get_ableton_connection()
         count = ableton.send_command("get_session_info").get("track_count", 0)
-        if str(tracks).strip().lower() == "all":
-            wanted = list(range(1, count + 1))
-        else:
-            wanted = [int(t) for t in str(tracks).replace(" ", "").split(",") if t]
-        bad = [t for t in wanted if t < 1 or t > count]
+        main_id = _import_analyzer_link().MAIN_TRACK_ID
+        wanted = []
+        for tok in str(tracks).replace(" ", "").lower().split(","):
+            if not tok:
+                continue
+            if tok == "all":
+                wanted.extend(range(1, count + 1))
+            elif tok in ("main", "master"):
+                wanted.append("main")
+            else:
+                wanted.append(int(tok))
+        wanted = list(dict.fromkeys(wanted))  # drop repeats, keep order
+        bad = [t for t in wanted if t != "main" and (t < 1 or t > count)]
         if bad:
             return "Track number(s) out of range (1-{0}): {1}".format(count, bad)
+        if "main" in wanted and count >= main_id:
+            return "Track ID {0} is reserved for the Main analyzer; this set has {1} tracks.".format(main_id, count)
         suffix = {48000: "", 44100: "%2044k"}.get(int(sample_rate))
         if suffix is None:
             return "No analyzer build for {0} Hz (available: 48000, 44100).".format(sample_rate)
         uri = _ANALYZER_URI.format(suffix=suffix)
         lines = []
         for t in wanted:
-            ti = t - 1
+            is_main = t == "main"
+            ti = MAIN_TRACK_INDEX if is_main else t - 1
+            tid = main_id if is_main else t
             info = ableton.send_command("get_track_info", {"track_index": ti})
-            name = info.get("name", "track %d" % t)
+            name = info.get("name", "Main" if is_main else "track %d" % t)
             devices = info.get("devices", [])
             existing = [i for i, d in enumerate(devices) if str(d.get("name", "")).startswith("MCP Mix Analyzer")]
             if existing and replace:
@@ -1870,7 +1908,7 @@ def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, 
                     ableton.send_command("delete_device", {"track_index": ti, "device_index": i})
                 existing = []
             if not existing:
-                if not info.get("is_audio_track", True) and not devices:
+                if not is_main and not info.get("is_audio_track", True) and not devices:
                     lines.append("  {0} ({1}): skipped, MIDI track with no instrument yet".format(t, name))
                     continue
                 ableton.send_command("load_browser_item", {"track_index": ti, "item_uri": uri})
@@ -1882,8 +1920,9 @@ def analyzer_setup(ctx: Context, tracks: str = "all", sample_rate: int = 48000, 
                     continue
             ableton.send_command("set_device_parameter", {
                 "track_index": ti, "device_index": existing[-1], "chain_index": None,
-                "parameter_name": "Track ID", "parameter_index": None, "value": t / 127.0})
-            lines.append("  {0} ({1}): analyzer ready, Track ID {0}".format(t, name))
+                "parameter_name": "Track ID", "parameter_index": None, "value": tid / 127.0})
+            lines.append("  {0} ({1}): analyzer ready, Track ID {2}".format(
+                "Main" if is_main else t, name, tid))
         return "Analyzer setup ({0} Hz build):\n".format(sample_rate) + "\n".join(lines)
     except Exception as e:
         logger.error("analyzer_setup failed: %s", e)
@@ -1944,7 +1983,8 @@ def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = Fals
                     "analyzer devices are enabled.")
         set_path = ableton.send_command("get_session_info").get("file_path")
         stems, notes, skipped, soloed, approx = {}, [], [], [], []
-        for track_id, summary in sorted(heard["tracks"].items()):
+        main, heard_tracks = link.split_main(heard["tracks"])
+        for track_id, summary in sorted(heard_tracks.items()):
             state = _live_track_state(ableton, mc, track_id)
             name = state["name"]
             if state["mute"]:
@@ -1964,6 +2004,8 @@ def live_mixcheck(ctx: Context, seconds: float = 8.0, show_accepted: bool = Fals
         intent = mc.load_intent(mc.intent_path_for(set_path))
         findings, hidden, roles = mc.build_report(stems, intent.get("roles"), intent, show_accepted, levels)
         report = mc.format_live_report(stems, findings, hidden, roles, seconds, levels)
+        if main is not None:
+            report += "\n\n" + _import_songcheck().main_peak_line([main.get("peak_db")])
         if skipped:
             report += "\n\nSkipped (muted): " + ", ".join(skipped)
         if soloed:
@@ -2734,7 +2776,7 @@ def manage_clip_automation(
 @mcp.tool()
 def get_device_parameters(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 1,
     chain_index: int = 0,
     category: str = "",
@@ -2744,7 +2786,7 @@ def get_device_parameters(
     """List parameters for a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number on the track (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
       the first device of that chain; use device_path for any other device.
@@ -2761,7 +2803,7 @@ def get_device_parameters(
         get_alias_for_param = _aliases.get_alias_for_param
 
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         if (device_path or "").strip():
             ref = _device_ref(ti, device_path)
         else:
@@ -2834,7 +2876,7 @@ def get_device_parameters(
 @mcp.tool()
 def set_device_parameter(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 1,
     chain_index: int = 0,
     parameter_name: str = "",
@@ -2845,7 +2887,7 @@ def set_device_parameter(
     """Set a device parameter value.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
       the first device of that chain; use device_path for any other device.
@@ -2858,7 +2900,7 @@ def set_device_parameter(
         resolve_alias = _import_plugin_aliases().resolve_alias
 
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         if (device_path or "").strip():
             ref = _device_ref(ti, device_path)
         else:
@@ -2925,7 +2967,7 @@ def set_device_parameter(
 @mcp.tool()
 def enable_device(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 0,
     device_name: str = "",
     chain_index: int = 0,
@@ -2934,7 +2976,7 @@ def enable_device(
     """Enable (activate) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index; top-level devices only).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
@@ -2948,7 +2990,7 @@ def enable_device(
 @mcp.tool()
 def disable_device(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 0,
     device_name: str = "",
     chain_index: int = 0,
@@ -2957,7 +2999,7 @@ def disable_device(
     """Disable (bypass) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index; top-level devices only).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
@@ -2973,7 +3015,7 @@ def _toggle_device(track_index, device_index, device_name, chain_index, enabled,
     """Shared logic for enable/disable device."""
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         if (device_path or "").strip():
             result = ableton.send_command("set_device_enabled", dict(
                 _device_ref(ti, device_path), enabled=enabled))
@@ -3036,7 +3078,7 @@ def _format_chain_lines(chains: List[Dict[str, Any]], rack_path: str, indent: in
 @mcp.tool()
 def get_chain_info(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 1,
     chain_index: int = 0,
     device_path: str = "",
@@ -3052,14 +3094,14 @@ def get_chain_info(
     rack at device 1; "1.1.2.1.3" = device 3 in chain 1 of a rack nested at 1.1.2.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number of the rack (1-based, default 1).
     - chain_index: Chain number (1-based) to show alone. 0 = all chains.
     - device_path: Path to the rack instead of device_index (for nested racks).
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         ci = _optional_to_zero_based(chain_index, "chain_index")
         if (device_path or "").strip():
             ref = _device_ref(ti, device_path)
@@ -3132,7 +3174,7 @@ def get_drum_pad_info(ctx: Context, track_index: int, device_index: int = 1) -> 
 @mcp.tool()
 def delete_device(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 0,
     device_name: str = "",
     device_path: str = "",
@@ -3140,7 +3182,7 @@ def delete_device(
     """Delete a device from a track, or from inside a rack with device_path.
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number (1-based).
     - device_name: Device name (alternative to device_index; top-level devices only).
     - device_path: Device inside racks, e.g. "1.1.5" (see get_chain_info for paths).
@@ -3148,7 +3190,7 @@ def delete_device(
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         if (device_path or "").strip():
             result = ableton.send_command("delete_device", _device_ref(ti, device_path))
             return "Deleted {0} at {1}. {2} devices remaining in that chain.".format(
@@ -3302,7 +3344,7 @@ def delete_track(
 @mcp.tool()
 def navigate_device_preset(
     ctx: Context,
-    track_index: int,
+    track_index: Union[int, str],
     device_index: int = 1,
     chain_index: int = 0,
     direction: str = "next",
@@ -3311,7 +3353,7 @@ def navigate_device_preset(
     """Navigate device presets (next/previous/current).
 
     Parameters:
-    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - track_index: Track number (1-based). Return tracks come after session tracks. Use "main" for the Main (master) track.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain). Reaches only
       the first device of that chain; use device_path for any other device.
@@ -3320,7 +3362,7 @@ def navigate_device_preset(
     """
     try:
         ableton = get_ableton_connection()
-        ti = _to_zero_based(track_index, "track_index")
+        ti = _track_ref(track_index)
         if (device_path or "").strip():
             ref = _device_ref(ti, device_path)
         else:

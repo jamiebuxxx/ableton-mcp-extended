@@ -121,6 +121,19 @@ def slice_tracks(summaries: Dict[int, Dict[str, Any]], states: Dict[int, Dict[st
     return tracks, skipped
 
 
+MAIN_TRACK_ID = 127  # analyzer Track ID on the Main track (same value as analyzer_link.MAIN_TRACK_ID)
+
+
+def main_peak_line(peaks) -> str:
+    """One report line for the Main analyzer's highest peak, or "" if no Main analyzer was heard."""
+    peaks = [p for p in peaks if p is not None]
+    if not peaks:
+        return ""
+    peak = max(peaks)
+    return "Main: highest peak %.1f dBFS (headroom %.1f dB, Main analyzer, before the Main fader)." % (
+        peak, -peak)
+
+
 def make_slice(index: int, start_beat: float, end_beat: float, seconds: float,
                tracks: Dict[str, Any], num: int = 4, denom: int = 4) -> Dict[str, Any]:
     return {"index": index, "start_beat": start_beat, "end_beat": end_beat, "seconds": seconds,
@@ -368,6 +381,9 @@ def format_song_report(result: Dict[str, Any], intent: Dict[str, Any],
     if result.get("partial"):
         lines.append("PARTIAL: %s (requested bars %d-%d)." % (
             result.get("reason") or "run did not finish", result.get("start_bar", 0), result.get("end_bar", 0)))
+    main_line = main_peak_line([s.get("main_peak_db") for s in slices])
+    if main_line:
+        lines.append(main_line)
     lines.append("")
     lines.append("Tracks (stats over the slices where each track plays):")
     for n in sorted(aggregates):
@@ -537,7 +553,8 @@ class SongJob:
     def _record_slice(self, index: int, start_beat: float, end_beat: float, seconds: float,
                       frames: List[Dict[str, Any]]) -> None:
         mc = _import_mixcheck()
-        summaries = self._summarize(frames)
+        summaries = dict(self._summarize(frames))
+        main = summaries.pop(MAIN_TRACK_ID, None)  # the Main is reported on its own, never as a stem
         states = self.meta["states"]
         faders: Dict[int, Tuple[float, bool]] = {}
         for track_id in summaries:
@@ -552,6 +569,8 @@ class SongJob:
         tracks, skipped = slice_tracks(summaries, states, faders, self.include_groups)
         record = make_slice(index, start_beat, end_beat, seconds, tracks,
                             self.meta.get("num", 4), self.meta.get("denom", 4))
+        if main is not None:
+            record["main_peak_db"] = main.get("peak_db")
         with self._lock:
             self.slices.append(record)
             self.skipped.extend(n for n in skipped if n not in self.skipped)
