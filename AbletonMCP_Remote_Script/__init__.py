@@ -243,7 +243,8 @@ class AbletonMCP(ControlSurface):
                                  "set_device_parameter", "set_device_enabled",
                                  "delete_device", "navigate_preset",
                                  "delete_track",
-                                 "set_track_volume", "set_track_panning"]:
+                                 "set_track_volume", "set_track_panning",
+                                 "set_track_send"]:
                 # Use a thread-safe approach with a response queue
                 response_queue = queue.Queue()
                 
@@ -394,6 +395,10 @@ class AbletonMCP(ControlSurface):
                             ti = params.get("track_index", 0)
                             panning = params.get("panning", 0.0)
                             result = self._set_track_panning(ti, panning)
+                        elif command_type == "set_track_send":
+                            result = self._set_track_send(params.get("track_index", 0),
+                                                          params.get("send_index", 0),
+                                                          params.get("value", 0.0))
                         elif command_type == "navigate_preset":
                             ti = params.get("track_index", 0)
                             di = params.get("device_index", 0)
@@ -431,6 +436,12 @@ class AbletonMCP(ControlSurface):
             elif command_type == "get_track_volume":
                 ti = params.get("track_index", 0)
                 response["result"] = self._get_track_volume(ti)
+            elif command_type == "get_track_sends":
+                response["result"] = self._get_track_sends(params.get("track_index", 0))
+            elif command_type == "get_clip_notes":
+                response["result"] = self._get_clip_notes(
+                    params.get("track_index", 0), params.get("clip_index"),
+                    params.get("arrangement", False), params.get("clip_name"))
             elif command_type == "get_browser_item":
                 uri = params.get("uri", None)
                 path = params.get("path", None)
@@ -850,6 +861,86 @@ class AbletonMCP(ControlSurface):
             }
         except Exception as e:
             self.log_message("Error setting track panning: " + str(e))
+            raise
+
+    def _send_info(self, index, param):
+        names = [rt.name for rt in self._song.return_tracks]
+        return {
+            "index": index,
+            "return_name": names[index] if index < len(names) else None,
+            "value": param.value,
+            "min": param.min,
+            "max": param.max,
+            "display": self._param_display(param),
+        }
+
+    def _get_track_sends(self, track_index):
+        """Send levels of a track (one per return track, in return order)."""
+        try:
+            track = self._resolve_track(track_index)
+            sends = list(track.mixer_device.sends)
+            return {"track_name": track.name,
+                    "sends": [self._send_info(i, p) for i, p in enumerate(sends)]}
+        except Exception as e:
+            self.log_message("Error getting track sends: " + str(e))
+            raise
+
+    def _set_track_send(self, track_index, send_index, value):
+        """Set one send level (normalized value, clamped to the send's range)."""
+        try:
+            track = self._resolve_track(track_index)
+            sends = list(track.mixer_device.sends)
+            if send_index < 0 or send_index >= len(sends):
+                raise IndexError("Send index {0} out of range (0-{1}) on track '{2}'".format(
+                    send_index, len(sends) - 1, track.name))
+            param = sends[send_index]
+            param.value = max(param.min, min(param.max, float(value)))
+            result = self._send_info(send_index, param)
+            result["track_name"] = track.name
+            return result
+        except Exception as e:
+            self.log_message("Error setting track send: " + str(e))
+            raise
+
+    def _get_clip_notes(self, track_index, clip_index, arrangement=False, clip_name=None):
+        """MIDI notes of a session clip (clip_index = slot) or an arrangement clip."""
+        try:
+            if arrangement:
+                track, clip = self._resolve_arrangement_clip(track_index, clip_index, clip_name)
+            else:
+                if track_index < 0 or track_index >= len(self._song.tracks):
+                    raise IndexError("Track index {0} out of range (0-{1})".format(
+                        track_index, len(self._song.tracks) - 1))
+                track = self._song.tracks[track_index]
+                slots = list(track.clip_slots)
+                if clip_index is None or clip_index < 0 or clip_index >= len(slots):
+                    raise IndexError("Clip slot {0} out of range on track '{1}'".format(clip_index, track.name))
+                if not slots[clip_index].has_clip:
+                    raise ValueError("Clip slot {0} on track '{1}' is empty".format(clip_index + 1, track.name))
+                clip = slots[clip_index].clip
+            if not getattr(clip, "is_midi_clip", False):
+                raise ValueError("Clip '{0}' is not a MIDI clip".format(clip.name))
+            length = float(clip.length)
+            notes = []
+            if hasattr(clip, "get_notes_extended"):
+                for n in clip.get_notes_extended(0, 128, 0.0, max(length, 1e-6) + 1e6):
+                    notes.append({"pitch": int(n.pitch), "start": float(n.start_time),
+                                  "duration": float(n.duration), "velocity": float(n.velocity),
+                                  "mute": bool(n.mute)})
+            else:
+                for pitch, start, duration, velocity, mute in clip.get_notes(0.0, 0, length + 1e6, 128):
+                    notes.append({"pitch": int(pitch), "start": float(start), "duration": float(duration),
+                                  "velocity": float(velocity), "mute": bool(mute)})
+            notes.sort(key=lambda n: (n["start"], n["pitch"]))
+            result = {"track_name": track.name, "clip_name": clip.name, "length": length,
+                      "loop_start": getattr(clip, "loop_start", None),
+                      "loop_end": getattr(clip, "loop_end", None),
+                      "notes": notes}
+            if arrangement:
+                result["start_time"] = clip.start_time
+            return result
+        except Exception as e:
+            self.log_message("Error getting clip notes: " + str(e))
             raise
 
     def _create_clip(self, track_index, clip_index, length):

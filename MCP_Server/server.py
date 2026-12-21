@@ -132,7 +132,7 @@ class AbletonConnection:
             "add_notes_to_arrangement_clip",
             "set_device_parameter", "set_device_enabled",
             "delete_device", "navigate_preset",
-            "set_track_volume", "set_track_panning",
+            "set_track_volume", "set_track_panning", "set_track_send",
         ]
         
         try:
@@ -681,6 +681,131 @@ def set_track_panning(ctx: Context, track_index: Union[int, str], panning: float
     except Exception as e:
         logger.error(f"Error setting track panning: {str(e)}")
         return f"Error setting track panning: {str(e)}"
+
+
+@mcp.tool()
+def get_track_sends(ctx: Context, track_index: Union[int, str]) -> str:
+    """Read a track's send levels, one per return track (A, B, ...).
+
+    Parameters:
+    - track_index: Track number (1-based). Return tracks come after session tracks.
+    """
+    try:
+        ableton = get_ableton_connection()
+        result = ableton.send_command("get_track_sends", {"track_index": _track_ref(track_index)})
+        sends = result.get("sends", [])
+        if not sends:
+            return "Track '{0}' has no sends (no return tracks).".format(result.get("track_name", "?"))
+        lines = ["Sends on '{0}':".format(result.get("track_name", "?"))]
+        for snd in sends:
+            lines.append("  {0}. {1}: {2} (value {3:.4f})".format(
+                snd["index"] + 1, snd.get("return_name") or "?", snd.get("display") or "?", snd.get("value", 0.0)))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error getting track sends: {str(e)}")
+        return f"Error getting track sends: {str(e)}"
+
+
+def _send_ref(send: Union[int, str], return_names: List[str]) -> int:
+    """0-based send index from 1, "1", "A" (Live's return letter) or a return track's name."""
+    text = str(send).strip()
+    if text.isdigit():
+        n = int(text)
+        if n < 1:
+            raise ValueError("send numbers are 1-based, got {0}".format(text))
+        return n - 1
+    if len(text) == 1 and text.isalpha():
+        return ord(text.upper()) - ord("A")
+    wanted = text.lower()
+    for i, name in enumerate(return_names):
+        bare = re.sub(r"^[A-Z]-", "", name or "")
+        if (name or "").lower() == wanted or bare.lower() == wanted:
+            return i
+    raise ValueError("No return track matches send '{0}' (returns: {1})".format(
+        text, ", ".join(return_names) or "none"))
+
+
+@mcp.tool()
+def set_track_send(ctx: Context, track_index: Union[int, str], send: str, value: float) -> str:
+    """Set one send level on a track.
+
+    Parameters:
+    - track_index: Track number (1-based). Return tracks come after session tracks.
+    - send: Which send: its number (1 = first return), Live's letter ("A"), or the return
+      track's name ("A-Reverb" or "Reverb").
+    - value: Normalized 0.0 (off, -inf dB) to 1.0 (0 dB, the send maximum). Check the
+      result's dB readout; get_track_sends shows current values.
+    """
+    try:
+        ableton = get_ableton_connection()
+        ti = _track_ref(track_index)
+        current = ableton.send_command("get_track_sends", {"track_index": ti})
+        names = [snd.get("return_name") for snd in current.get("sends", [])]
+        si = _send_ref(send, names)
+        result = ableton.send_command("set_track_send", {"track_index": ti, "send_index": si, "value": value})
+        return "Set send {0} ({1}) on '{2}' to {3} (value {4:.4f})".format(
+            si + 1, result.get("return_name") or "?", result.get("track_name", "?"),
+            result.get("display") or "?", result.get("value", value))
+    except Exception as e:
+        logger.error(f"Error setting track send: {str(e)}")
+        return f"Error setting track send: {str(e)}"
+
+
+_NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def _pitch_name(pitch: int) -> str:
+    """MIDI pitch to Live's note name (60 = C3)."""
+    return "{0}{1}".format(_NOTE_NAMES[pitch % 12], pitch // 12 - 2)
+
+
+@mcp.tool()
+def get_clip_notes(ctx: Context, track_index: int, clip_index: int = 0,
+                   arrangement_clip_index: int = 0, clip_name: str = "", max_notes: int = 500) -> str:
+    """Read the MIDI notes in a clip.
+
+    Give either a session clip (clip_index = slot number) or an arrangement clip
+    (arrangement_clip_index, as listed by get_arrangement_info, or clip_name).
+
+    Parameters:
+    - track_index: Track number (1-based).
+    - clip_index: Session clip slot (1-based). 0 = not a session clip.
+    - arrangement_clip_index: Arrangement clip number on the track (1-based). 0 = not used.
+    - clip_name: Arrangement clip name (alternative to arrangement_clip_index).
+    - max_notes: Most notes to list (the rest are counted).
+
+    Times are in beats from the clip start. Pitch names follow Live (60 = C3).
+    """
+    try:
+        ableton = get_ableton_connection()
+        ti = _to_zero_based(track_index, "track_index")
+        if arrangement_clip_index > 0 or clip_name:
+            params = {"track_index": ti, "arrangement": True,
+                      "clip_index": _optional_to_zero_based(arrangement_clip_index, "arrangement_clip_index"),
+                      "clip_name": clip_name or None}
+        elif clip_index > 0:
+            params = {"track_index": ti, "arrangement": False,
+                      "clip_index": _to_zero_based(clip_index, "clip_index")}
+        else:
+            return "Give clip_index (session slot), arrangement_clip_index or clip_name."
+        result = ableton.send_command("get_clip_notes", params)
+        notes = result.get("notes", [])
+        head = "'{0}' on '{1}': {2} note(s), length {3:g} beats".format(
+            result.get("clip_name") or "(unnamed)", result.get("track_name", "?"), len(notes),
+            result.get("length", 0.0))
+        if result.get("start_time") is not None:
+            head += ", starts at beat {0:g}".format(result["start_time"])
+        lines = [head, "start | pitch | dur | vel" + (" | mute" if any(n.get("mute") for n in notes) else "")]
+        for n in notes[:max(1, int(max_notes))]:
+            lines.append("{0:g} | {1} ({2}) | {3:g} | {4:g}{5}".format(
+                n["start"], _pitch_name(int(n["pitch"])), n["pitch"], n["duration"], n["velocity"],
+                " | muted" if n.get("mute") else ""))
+        if len(notes) > max_notes:
+            lines.append("... {0} more not shown".format(len(notes) - max_notes))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error getting clip notes: {str(e)}")
+        return f"Error getting clip notes: {str(e)}"
 
 
 @mcp.tool()
