@@ -671,3 +671,45 @@ class TestTrackInfoArrangementCount:
         script = _make_script([_GroupTrack("Bus")])
         script._get_device_type = lambda d: "x"
         assert script._get_track_info(0)["arrangement_clip_count"] is None
+
+
+class TestKeepAnalyzerLast:
+    def _dev(self, name):
+        d = MagicMock()
+        d.name = name
+        return d
+
+    def _script(self, devices):
+        track = _NormalTrack("Vox")
+        track.devices = devices
+        script = _make_script([track])
+
+        def move(device, target, index):
+            target.devices.remove(device)
+            target.devices.insert(index, device)
+        script._song.move_device = MagicMock(side_effect=move)
+        return script, track
+
+    def test_new_effect_moves_in_front_of_analyzer(self):
+        eq, an, comp = self._dev("EQ Eight"), self._dev("MCP Mix Analyzer"), self._dev("Pro-C 3")
+        script, track = self._script([eq, an, comp])
+        assert script._keep_analyzer_last(track, [eq, an]) == "moved"
+        assert [d.name for d in track.devices] == ["EQ Eight", "Pro-C 3", "MCP Mix Analyzer"]
+
+    def test_no_analyzer_means_no_move(self):
+        eq, comp = self._dev("EQ Eight"), self._dev("Pro-C 3")
+        script, track = self._script([eq, comp])
+        assert script._keep_analyzer_last(track, [eq]) is None
+        script._song.move_device.assert_not_called()
+
+    def test_loading_the_analyzer_itself_is_left_alone(self):
+        eq, an = self._dev("EQ Eight"), self._dev("MCP Mix Analyzer")
+        script, track = self._script([eq, an])
+        assert script._keep_analyzer_last(track, [eq]) is None
+
+    def test_refusal_is_reported(self):
+        an, comp = self._dev("MCP Mix Analyzer"), self._dev("Pro-C 3")
+        script, track = self._script([an, comp])
+        script._song.move_device = MagicMock(side_effect=RuntimeError("nope"))
+        script.log_message = lambda msg: None
+        assert script._keep_analyzer_last(track, [an]).startswith("error")

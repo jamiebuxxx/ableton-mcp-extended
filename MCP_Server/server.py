@@ -777,6 +777,19 @@ def set_tempo(ctx: Context, tempo: float) -> str:
         return f"Error setting tempo: {str(e)}"
 
 
+def _analyzer_move_note(result: Dict[str, Any]) -> str:
+    """Sentence about keeping the MCP Mix Analyzer last after a load ("" when nothing moved)."""
+    move = result.get("analyzer_move")
+    order = result.get("devices_after") or []
+    chain = " Chain now: {0}.".format(" > ".join(order)) if order else ""
+    if move == "moved":
+        return " Moved it in front of the MCP Mix Analyzer so the analyzer stays last." + chain
+    if move and str(move).startswith("error"):
+        return (" WARNING: it landed after the MCP Mix Analyzer and could not be moved ({0}); "
+                "run analyzer_setup(replace=True) on this track.").format(move) + chain
+    return ""
+
+
 @mcp.tool()
 def load_instrument_or_effect(ctx: Context, track_index: Union[int, str], uri: str) -> str:
     """
@@ -796,14 +809,15 @@ def load_instrument_or_effect(ctx: Context, track_index: Union[int, str], uri: s
         
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
+            note = _analyzer_move_note(result)
             new_devices = result.get("new_devices", [])
             if new_devices:
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}"
+                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}" + note
             else:
                 devices = result.get("devices_after", [])
                 if devices:
-                    return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
-                return f"Loaded instrument with URI '{uri}' on track {track_index}."
+                    return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}" + note
+                return f"Loaded instrument with URI '{uri}' on track {track_index}." + note
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:
@@ -1337,7 +1351,7 @@ def load_external_plugin(
         if result.get("loaded", False):
             return (
                 "Loaded external plugin '{0}' on track {1} (matched '{2}')."
-            ).format(chosen.get("name", "?"), track_index, plugin_name)
+            ).format(chosen.get("name", "?"), track_index, plugin_name) + _analyzer_move_note(result)
         return "Failed to load external plugin '{0}'.".format(chosen.get("name", "?"))
     except Exception as e:
         logger.error(f"Error loading external plugin: {str(e)}")

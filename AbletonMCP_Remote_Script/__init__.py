@@ -1210,10 +1210,12 @@ class AbletonMCP(ControlSurface):
             self._song.view.selected_track = track
             
             devices_before = [d.name for d in track.devices]
+            device_objs_before = list(track.devices)
 
             # Load the item
             app.browser.load_item(item)
 
+            analyzer_move = self._keep_analyzer_last(track, device_objs_before)
             devices_after = [d.name for d in track.devices]
             # Names present after the load that were not there before
             # (multiset difference, so duplicate device names still count).
@@ -1231,7 +1233,8 @@ class AbletonMCP(ControlSurface):
                 "track_name": track.name,
                 "uri": item_uri,
                 "new_devices": new_devices,
-                "devices_after": devices_after
+                "devices_after": devices_after,
+                "analyzer_move": analyzer_move
             }
             return result
         except Exception as e:
@@ -1239,6 +1242,33 @@ class AbletonMCP(ControlSurface):
             self.log_message(traceback.format_exc())
             raise
     
+    def _keep_analyzer_last(self, track, devices_before):
+        """Move devices that a load put after the MCP Mix Analyzer back in front of it.
+
+        Live appends a loaded effect at the end of the chain, i.e. after the analyzer,
+        which must stay last so it hears the whole chain. Returns None when nothing had
+        to move, "moved" when it did, or an error string when Live refused.
+        """
+        devices = list(track.devices)
+        analyzers = [i for i, d in enumerate(devices) if str(d.name).startswith("MCP Mix Analyzer")]
+        if not analyzers:
+            return None
+        new = [d for d in devices if not any(d is b for b in devices_before)]
+        new = [d for d in new if not str(d.name).startswith("MCP Mix Analyzer")]
+        first_analyzer = analyzers[0]
+        late = [d for d in new if devices.index(d) > first_analyzer]
+        if not late:
+            return None
+        try:
+            for d in late:
+                current = list(track.devices)
+                target = min(i for i, x in enumerate(current) if str(x.name).startswith("MCP Mix Analyzer"))
+                self._song.move_device(d, track, target)
+            return "moved"
+        except Exception as e:
+            self.log_message("Could not move device before the analyzer: " + str(e))
+            return "error: " + str(e)
+
     def _find_browser_item_by_uri(self, browser_or_item, uri, max_depth=10, current_depth=0):
         """Find a browser item by its URI"""
         try:

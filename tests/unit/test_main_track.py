@@ -111,3 +111,16 @@ class TestMainAnalyzerReporting:
         assert songcheck.main_peak_line([None, -6.5, -3.25]) == (
             "Main: highest peak -3.2 dBFS (headroom 3.2 dB, Main analyzer, before the Main fader).")
         assert songcheck.main_peak_line([None]) == ""
+
+
+class TestAnalyzerMoveNote:
+    def test_moved(self):
+        note = server._analyzer_move_note({"analyzer_move": "moved",
+                                           "devices_after": ["EQ", "Pro-C 3", "MCP Mix Analyzer"]})
+        assert "in front of the MCP Mix Analyzer" in note and "EQ > Pro-C 3 > MCP Mix Analyzer" in note
+
+    def test_error(self):
+        assert "WARNING" in server._analyzer_move_note({"analyzer_move": "error: nope"})
+
+    def test_nothing(self):
+        assert server._analyzer_move_note({"analyzer_move": None}) == ""
