@@ -869,11 +869,23 @@ def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
         return f"Error stopping clip: {str(e)}"
 
 @mcp.tool()
-def start_playback(ctx: Context) -> str:
-    """Start playing the Ableton session."""
+def start_playback(ctx: Context, bar: int = 0, beat: float = -1.0) -> str:
+    """Start playing the Ableton session.
+
+    With no position it plays from where set_song_time last put the playhead (or, if
+    nothing was set, from Live's start marker). Give bar (1-based) or beat (0-based) to
+    start from that position in one step.
+    """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("start_playback")
+        params = {}
+        if bar > 0 or beat >= 0:
+            params["time"] = _convert_bar_to_beat(bar, max(beat, 0.0))
+        result = ableton.send_command("start_playback", params or None)
+        if isinstance(result, dict) and result.get("time") is not None:
+            num, denom = _get_time_signature()
+            return "Started playback at bar {0} (beat {1:g})".format(
+                beat_to_bar(result["time"], num, denom), result["time"])
         return "Started playback"
     except Exception as e:
         logger.error(f"Error starting playback: {str(e)}")

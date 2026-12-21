@@ -285,7 +285,7 @@ class AbletonMCP(ControlSurface):
                             clip_index = params.get("clip_index", 0)
                             result = self._stop_clip(track_index, clip_index)
                         elif command_type == "start_playback":
-                            result = self._start_playback()
+                            result = self._start_playback(params.get("time"))
                         elif command_type == "stop_playback":
                             result = self._stop_playback()
                         elif command_type == "load_instrument_or_effect":
@@ -1011,13 +1011,31 @@ class AbletonMCP(ControlSurface):
             raise
     
     
-    def _start_playback(self):
-        """Start playing the session"""
+    def _start_playback(self, time=None):
+        """Start playing.
+
+        Song.start_playing() always starts from Live's start marker, so a position set
+        with set_song_time while stopped was ignored. When a position is given here, or
+        set_song_time ran while stopped and the playhead is still there, playback
+        continues from that position (Song.continue_playing) instead.
+        """
         try:
-            self._song.start_playing()
-            
+            pending = getattr(self, "_pending_start_time", None)
+            self._pending_start_time = None
+            if time is None and pending is not None and not self._song.is_playing:
+                # Only honour it if nobody moved the playhead since.
+                if abs(float(self._song.current_song_time) - float(pending)) < 1e-6:
+                    time = pending
+            if time is not None:
+                self._song.current_song_time = float(time)
+                if not self._song.is_playing:
+                    self._song.continue_playing()
+            else:
+                self._song.start_playing()
+
             result = {
-                "playing": self._song.is_playing
+                "playing": self._song.is_playing,
+                "time": self._song.current_song_time
             }
             return result
         except Exception as e:
@@ -1373,6 +1391,8 @@ class AbletonMCP(ControlSurface):
         """Set playback position."""
         try:
             self._song.current_song_time = time
+            # start_playback picks this up: Live's start_playing() would ignore it.
+            self._pending_start_time = None if self._song.is_playing else self._song.current_song_time
             return {"time": self._song.current_song_time}
         except Exception as e:
             self.log_message("Error setting song time: " + str(e))

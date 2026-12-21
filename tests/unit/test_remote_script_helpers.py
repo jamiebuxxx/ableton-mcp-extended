@@ -713,3 +713,51 @@ class TestKeepAnalyzerLast:
         script._song.move_device = MagicMock(side_effect=RuntimeError("nope"))
         script.log_message = lambda msg: None
         assert script._keep_analyzer_last(track, [an]).startswith("error")
+
+
+class TestPlaybackPosition:
+    def _script(self, playing=False):
+        script = _make_script([_NormalTrack("Kick")])
+        song = script._song
+        song.is_playing = playing
+        song.current_song_time = 0.0
+
+        def cont():
+            song.is_playing = True
+        song.continue_playing = MagicMock(side_effect=cont)
+        song.start_playing = MagicMock(side_effect=cont)
+        return script, song
+
+    def test_set_time_while_stopped_then_play_starts_there(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        script._start_playback()
+        song.continue_playing.assert_called_once()
+        song.start_playing.assert_not_called()
+        assert song.current_song_time == 64.0
+
+    def test_explicit_time_starts_there(self):
+        script, song = self._script()
+        result = script._start_playback(32.0)
+        song.continue_playing.assert_called_once()
+        assert result["time"] == 32.0
+
+    def test_plain_play_uses_start_marker(self):
+        script, song = self._script()
+        script._start_playback()
+        song.start_playing.assert_called_once()
+
+    def test_playhead_moved_by_hand_wins(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        song.current_song_time = 8.0  # user clicked elsewhere in Live
+        script._start_playback()
+        song.start_playing.assert_called_once()
+
+    def test_pending_position_is_used_once(self):
+        script, song = self._script()
+        script._set_song_time(64.0)
+        script._start_playback()
+        song.is_playing = False
+        script._start_playback()
+        assert song.start_playing.call_count == 1
