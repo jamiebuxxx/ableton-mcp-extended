@@ -726,6 +726,7 @@ class TestPlaybackPosition:
             song.is_playing = True
         song.continue_playing = MagicMock(side_effect=cont)
         song.start_playing = MagicMock(side_effect=cont)
+        script.schedule_message = lambda ticks, fn: fn()
         return script, song
 
     def test_set_time_while_stopped_then_play_starts_there(self):

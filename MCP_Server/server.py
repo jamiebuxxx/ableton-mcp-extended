@@ -937,11 +937,11 @@ def load_instrument_or_effect(ctx: Context, track_index: Union[int, str], uri: s
             note = _analyzer_move_note(result)
             new_devices = result.get("new_devices", [])
             if new_devices:
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}" + note
+                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}." + note
             else:
                 devices = result.get("devices_after", [])
                 if devices:
-                    return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}" + note
+                    return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}." + note
                 return f"Loaded instrument with URI '{uri}' on track {track_index}." + note
         else:
             return f"Failed to load instrument with URI '{uri}'"
@@ -2659,11 +2659,10 @@ def create_arrangement_midi_clip(
             length = length_beats
 
         ti = _to_zero_based(track_index, "track_index")
-        result = ableton.send_command("create_arrangement_clip", {
-            "track_index": ti,
-            "position": position,
-            "length": length,
-        })
+        params = {"track_index": ti, "position": position, "length": length}
+        if name:
+            params["name"] = name
+        result = ableton.send_command("create_arrangement_clip", params)
 
         msg = (f"Created MIDI clip on track {track_index} at "
                f"bar {beat_to_bar(position, num, denom)}, "

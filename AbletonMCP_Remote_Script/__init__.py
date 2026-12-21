@@ -320,7 +320,8 @@ class AbletonMCP(ControlSurface):
                             ti = params.get("track_index", 0)
                             pos = params.get("position", 0.0)
                             length = params.get("length", 4.0)
-                            result = self._create_arrangement_clip(ti, pos, length)
+                            result = self._create_arrangement_clip(ti, pos, length,
+                                                                   params.get("name") or None)
                         elif command_type == "create_arrangement_audio_clip":
                             ti = params.get("track_index", 0)
                             pos = params.get("position", 0.0)
@@ -1120,7 +1121,18 @@ class AbletonMCP(ControlSurface):
             if time is not None:
                 self._song.current_song_time = float(time)
                 if not self._song.is_playing:
-                    self._song.continue_playing()
+                    # Live applies a new position on its next tick; continuing in the same
+                    # tick resumes from where playback last stopped. Start one tick later.
+                    target = float(time)
+
+                    def _go():
+                        self._song.current_song_time = target
+                        self._song.continue_playing()
+                    try:
+                        self.schedule_message(1, _go)
+                    except Exception:
+                        _go()
+                    return {"playing": True, "time": target, "scheduled": True}
             else:
                 self._song.start_playing()
 
@@ -1574,8 +1586,8 @@ class AbletonMCP(ControlSurface):
         if track == self._song.master_track:
             raise ValueError("Cannot create arrangement clips on master track")
 
-    def _create_arrangement_clip(self, track_index, position, length):
-        """Create MIDI clip in arrangement."""
+    def _create_arrangement_clip(self, track_index, position, length, name=None):
+        """Create MIDI clip in arrangement (optionally named)."""
         try:
             if track_index < 0 or track_index >= len(self._song.tracks):
                 raise IndexError("Track index out of range")
@@ -1587,6 +1599,8 @@ class AbletonMCP(ControlSurface):
             result = {"start_time": position, "length": length, "is_midi": True}
             for clip in track.arrangement_clips:
                 if abs(clip.start_time - position) < 0.01:
+                    if name:
+                        clip.name = name
                     result = self._get_arrangement_clip_info(clip)
                     break
             result["overlapped_clips"] = overlapped

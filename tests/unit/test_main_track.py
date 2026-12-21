@@ -111,6 +111,7 @@ class TestMainAnalyzerReporting:
         assert songcheck.main_peak_line([None, -6.5, -3.25]) == (
             "Main: highest peak -3.2 dBFS (headroom 3.2 dB, Main analyzer, before the Main fader).")
         assert songcheck.main_peak_line([None]) == ""
+        assert songcheck.main_peak_line([-120.0]).startswith("Main: silent")
 
 
 class TestAnalyzerMoveNote:

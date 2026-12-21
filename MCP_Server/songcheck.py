@@ -130,6 +130,8 @@ def main_peak_line(peaks) -> str:
     if not peaks:
         return ""
     peak = max(peaks)
+    if peak <= -119.0:
+        return "Main: silent (Main analyzer heard nothing; is anything playing?)."
     return "Main: highest peak %.1f dBFS (headroom %.1f dB, Main analyzer, before the Main fader)." % (
         peak, -peak)
 

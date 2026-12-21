@@ -427,7 +427,7 @@ class TestLoadInstrumentOrEffectMessage:
 
         result = load_instrument_or_effect(MagicMock(), track_index=2, uri="query:Synths#Wavetable")
 
-        assert result.endswith("on track 2. New devices: Wavetable")
+        assert result.endswith("on track 2. New devices: Wavetable.")
 
     @patch('MCP_Server.server.get_ableton_connection')
     def test_lists_devices_on_track_when_none_are_new(self, mock_conn):
@@ -440,7 +440,7 @@ class TestLoadInstrumentOrEffectMessage:
 
         result = load_instrument_or_effect(MagicMock(), track_index=1, uri="u")
 
-        assert result.endswith("on track 1. Devices on track: Drum Rack, EQ Eight")
+        assert result.endswith("on track 1. Devices on track: Drum Rack, EQ Eight.")
 
     @patch('MCP_Server.server.get_ableton_connection')
     def test_drops_device_clause_when_no_names_available(self, mock_conn):
